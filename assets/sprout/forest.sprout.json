@@ -1,0 +1,93 @@
+{
+  "format": "whale.sprout.graph",
+  "version": 1,
+  "output": 5,
+  "nodes": [
+    {
+      "id": 0,
+      "type": "surface_sampler",
+      "name": "1 km forest floor",
+      "enabled": true,
+      "inputs": [],
+      "params": {
+        "surface": { "type": "string", "value": "terrain" },
+        "spacing": { "type": "float", "value": 6.5 },
+        "jitter": { "type": "float", "value": 0.9 },
+        "density": { "type": "float", "value": 1.0 },
+        "point_extent": { "type": "float", "value": 0.5 },
+        "align": { "type": "bool", "value": true },
+        "write_attributes": { "type": "bool", "value": true }
+      }
+    },
+    {
+      "id": 1,
+      "type": "attribute_select",
+      "name": "walkable slope",
+      "enabled": true,
+      "inputs": [0],
+      "params": {
+        "attribute": { "type": "string", "value": "slope" },
+        "min": { "type": "float", "value": 0.68 },
+        "max": { "type": "float", "value": 1.0 },
+        "invert": { "type": "bool", "value": false },
+        "keep_zero_density": { "type": "bool", "value": false }
+      }
+    },
+    {
+      "id": 2,
+      "type": "density_filter",
+      "name": "thinning",
+      "enabled": true,
+      "inputs": [1],
+      "params": {
+        "lower": { "type": "float", "value": 0.45 },
+        "upper": { "type": "float", "value": 1.0 },
+        "invert": { "type": "bool", "value": false },
+        "normalize": { "type": "bool", "value": false }
+      }
+    },
+    {
+      "id": 3,
+      "type": "poisson_disk",
+      "name": "minimum spacing",
+      "enabled": true,
+      "inputs": [2],
+      "params": {
+        "min_distance": { "type": "float", "value": 3.4 },
+        "randomize": { "type": "bool", "value": true }
+      }
+    },
+    {
+      "id": 4,
+      "type": "transform_jitter",
+      "name": "tree variety",
+      "enabled": true,
+      "inputs": [3],
+      "params": {
+        "offset_min": { "type": "vec3", "value": [-0.5, 0.0, -0.5] },
+        "offset_max": { "type": "vec3", "value": [0.5, 0.0, 0.5] },
+        "rotation_min": { "type": "vec3", "value": [0.0, 0.0, 0.0] },
+        "rotation_max": { "type": "vec3", "value": [0.03, 6.2831853, 0.03] },
+        "scale_min": { "type": "float", "value": 0.85 },
+        "scale_max": { "type": "float", "value": 1.55 },
+        "uniform_scale": { "type": "bool", "value": false },
+        "recompute_seed": { "type": "bool", "value": true }
+      }
+    },
+    {
+      "id": 5,
+      "type": "foliage_spawner",
+      "name": "forest instances",
+      "enabled": true,
+      "inputs": [4],
+      "params": {
+        "mesh": { "type": "int", "value": 1 },
+        "material": { "type": "int", "value": 0 },
+        "variant_count": { "type": "int", "value": 3 },
+        "color": { "type": "vec4", "value": [0.30, 0.52, 0.24, 1.0] },
+        "max_distance": { "type": "float", "value": 480.0 },
+        "wind": { "type": "float", "value": 0.18 }
+      }
+    }
+  ]
+}

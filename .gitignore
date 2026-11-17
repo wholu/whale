@@ -1,0 +1,78 @@
+# Build output
+build/
+out/
+dist/
+bin/
+obj/
+.build-locks/
+build-smoke/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+
+# Visual Studio / VS Code
+.vs/
+.vscode/
+*.sln
+*.vcxproj*
+*.user
+
+# Xcode
+*.xcodeproj/
+xcuserdata/
+
+# Binaries and debug artifacts
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.obj
+*.o
+*.a
+*.lib
+*.so
+*.dylib
+*.spv
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local debug captures
+.tmp_*.png
+.tmp_*.md5
+
+# Logs
+*.log
+
+# Fuzzer artifacts (last inputs, crash reproducers)
+/fuzz-artifacts/
+
+# Editor layout and other local state
+.whale/
+.build-locks/
+.ccache/
+logs/
+saves/
+
+# Local read-only reference repositories (not part of this project)
+/resources/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Rust host tools (Cargo target dir if built outside the CMake build tree)
+tools/rs/*/target/
+
+# Rust workspace and its per-crate targets
+/target/
+engine/safety/target/
+
+# Rust subsystem crates (each has its own nested workspace / target dir)
+rust/**/target/
+rust/**/Cargo.lock.bak
+rust/**/*.rs.bk

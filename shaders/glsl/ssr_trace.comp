@@ -1,0 +1,747 @@
+#version 450
+
+// R3 screen-space reflection: half-resolution ray march against the scene depth, shaded by the lit
+// HDR color, with a prefiltered IBL cubemap as the miss fallback.
+//
+// Two deterministic traversal paths share the same ray setup, thickness rule and confidence tail:
+//
+//   * linear  the 12-step march + 4 binary-refinement steps (the original, always available path);
+//   * Hi-Z    a coarse-to-fine traversal over the optional Strata min/max depth pyramid. It starts
+//             at a coarse mip, tests each cell's min/max depth against the ray's depth interval,
+//             advances to the cell exit on a rejection, descends on a candidate or an
+//             incomplete cell, and at mip 0 falls back to the same point/thickness test plus a
+//             bounded binary search inside the cell.
+//
+// `params5.x` selects the path at runtime. When no pyramid is bound the buffer slot holds a 1x1
+// placeholder and the shader takes the linear path, so the pass output is unchanged.
+//
+// Rough surfaces are rejected before marching (roughness >= max_roughness). Misses still write the
+// IBL color so a deferred specular merge can consume the target directly, but they write
+// confidence 0; the forward composite only blends credited hits, which avoids counting the IBL
+// specular term twice.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform SsrParams {
+    mat4 view;
+    mat4 projection;
+    mat4 inverse_projection;
+    vec4 viewport;  // xy = full size, zw = half size
+    vec4 params0;   // x = max distance, y = thickness, z = max roughness, w = material roughness
+    vec4 params1;   // x = intensity, y = edge fade, z = distance fade, w = fallback max lod
+    vec4 params2;   // x = steps, y = refine steps, z = near, w = far
+    vec4 params3;   // x = has normals, y = has material, z = has fallback, w = normals encoded
+    vec4 params4;   // x/y = half-res jitter in texels, z = sample index, w = temporal active
+    vec4 params5;   // x = has hzb, y = hzb mip 0 width, z = hzb mip 0 height, w = hzb levels
+    vec4 params6;   // x = hzb half mip 0, y = hiz start level, z = hiz max cells, w = 0
+    vec4 params7;   // x = cone enabled, y = tile size, z = base radius px, w = roughness radius px
+    vec4 params8;   // x = distance radius px, y = thickness scale, z = planar step scale,
+                    // w = planar depth range
+    vec4 params9;   // x = planar normal coherence, y = sky fraction, z = planar max velocity,
+                    // w = has velocity
+} p;
+
+layout(set = 0, binding = 1) uniform sampler2D depth_tex;
+layout(set = 0, binding = 2) uniform sampler2D normal_tex;
+layout(set = 0, binding = 3) uniform sampler2D material_tex;
+layout(set = 0, binding = 4) uniform sampler2D scene_tex;
+layout(set = 0, binding = 5) uniform samplerCube fallback_tex;
+layout(rgba16f, set = 0, binding = 6) uniform writeonly image2D out_reflection;
+// Interleaved (min, max) raw depth, level 0 first. `max == 0` marks an incomplete/unknown cell.
+layout(std430, set = 0, binding = 7) readonly buffer SsrHzb {
+    vec2 texels[];
+} hzb;
+// Opt-in classification debug/classification target (r = 0 sky, 1 planar, 2 complex). Bound to a
+// 1x1 placeholder when the cone path is off; `params7.x` gates every write.
+layout(rgba8, set = 0, binding = 8) uniform writeonly image2D out_classification;
+// Optional GBuffer velocity (UV motion). Used by the 8x8 tile classifier only; a placeholder is
+// bound when absent and `params9.w == 0` disables it.
+layout(set = 0, binding = 9) uniform sampler2D velocity_tex;
+
+// Hard bound on cell visits per ray, mirrored by kSsrHzbMaxCells in ScreenSpace.h and by the CPU
+// oracle. params6.z may lower it at runtime; the shader never exceeds this constant.
+const int kSsrHzbMaxCells = 128;
+
+// Opt-in cone trace. The same literals are in ScreenSpace.cpp; no random sampling or per-pixel
+// rotation, so the footprint is reproducible.
+const int kSsrTileSize = 8;
+const vec2 kSsrConeTaps[16] = vec2[16](
+    vec2(1.0, 0.0), vec2(0.70710678, 0.70710678), vec2(0.0, 1.0),
+    vec2(-0.70710678, 0.70710678), vec2(-1.0, 0.0), vec2(-0.70710678, -0.70710678),
+    vec2(0.0, -1.0), vec2(0.70710678, -0.70710678), vec2(0.5, 0.0),
+    vec2(0.35355339, 0.35355339), vec2(0.0, 0.5), vec2(-0.35355339, 0.35355339),
+    vec2(-0.5, 0.0), vec2(-0.35355339, -0.35355339), vec2(0.0, -0.5),
+    vec2(0.35355339, -0.35355339));
+
+vec3 view_position_from_depth(vec2 uv, float depth) {
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 view = p.inverse_projection * clip;
+    return view.xyz / max(view.w, 1.0e-6);
+}
+
+vec3 safe_normalize(vec3 value, vec3 fallback) {
+    float squared = dot(value, value);
+    if (!(squared > 1.0e-12) || isnan(squared) || isinf(squared)) {
+        return fallback;
+    }
+    return value * inversesqrt(squared);
+}
+
+vec3 load_normal(ivec2 pixel) {
+    vec4 value = texelFetch(normal_tex, pixel, 0);
+    vec3 world = p.params3.w > 0.5 ? value.xyz * 2.0 - 1.0 : value.xyz;
+    // A degenerate/NaN normal returns zero; main() turns that into a confidence-0 miss instead of
+    // tracing with a NaN direction.
+    return safe_normalize(mat3(p.view) * world, vec3(0.0));
+}
+
+vec3 reconstructed_normal(ivec2 pixel, vec3 view_position) {
+    ivec2 maximum = ivec2(p.viewport.xy) - ivec2(1, 1);
+    ivec2 left = clamp(pixel + ivec2(-1, 0), ivec2(0, 0), maximum);
+    ivec2 right = clamp(pixel + ivec2(1, 0), ivec2(0, 0), maximum);
+    ivec2 top = clamp(pixel + ivec2(0, -1), ivec2(0, 0), maximum);
+    ivec2 bottom = clamp(pixel + ivec2(0, 1), ivec2(0, 0), maximum);
+    vec2 full_size = p.viewport.xy;
+
+    vec3 left_position =
+        view_position_from_depth((vec2(left) + 0.5) / full_size, texelFetch(depth_tex, left, 0).r);
+    vec3 right_position =
+        view_position_from_depth((vec2(right) + 0.5) / full_size, texelFetch(depth_tex, right, 0).r);
+    vec3 top_position =
+        view_position_from_depth((vec2(top) + 0.5) / full_size, texelFetch(depth_tex, top, 0).r);
+    vec3 bottom_position =
+        view_position_from_depth((vec2(bottom) + 0.5) / full_size, texelFetch(depth_tex, bottom, 0).r);
+
+    vec3 normal = cross(right_position - left_position, bottom_position - top_position);
+    float squared = dot(normal, normal);
+    if (!(squared > 1.0e-12) || isnan(squared) || isinf(squared)) {
+        return vec3(0.0);
+    }
+    normal *= inversesqrt(squared);
+    if (dot(normal, safe_normalize(-view_position, vec3(0.0, 0.0, 1.0))) < 0.0) {
+        normal = -normal;
+    }
+    return normal;
+}
+
+vec2 project_view_position(vec3 position) {
+    vec4 clip = p.projection * vec4(position, 1.0);
+    vec2 ndc = clip.xy / max(clip.w, 1.0e-5);
+    return vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+}
+
+float smoothstep01(float edge0, float edge1, float value) {
+    float t = clamp((value - edge0) / max(edge1 - edge0, 1.0e-6), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+float linearize_depth(float depth, float near_plane, float far_plane) {
+    float near_value = max(near_plane, 1.0e-4);
+    float far_value = max(far_plane, near_value + 1.0e-4);
+    float clamped = clamp(depth, 0.0, 1.0);
+    return (near_value * far_value) / (far_value - clamped * (far_value - near_value));
+}
+
+vec3 fallback_color(vec3 reflection_direction, float roughness) {
+    if (p.params3.z < 0.5) {
+        return vec3(0.0);
+    }
+    float mip = clamp(roughness, 0.0, 1.0) * max(p.params1.w, 0.0);
+    return textureLod(fallback_tex, reflection_direction, mip).rgb;
+}
+
+float fetch_depth(vec2 uv, ivec2 full_size) {
+    ivec2 pixel = clamp(ivec2(uv * vec2(full_size)), ivec2(0, 0), full_size - ivec2(1, 1));
+    return texelFetch(depth_tex, pixel, 0).r;
+}
+
+// Level width/height and flat offset. These mirror ssr_hzb_level_extent() and
+// ssr_hzb_level_offset() in ScreenSpace.h.
+int hiz_level_width(int level) { return max(int(p.params5.y) >> level, 1); }
+int hiz_level_height(int level) { return max(int(p.params5.z) >> level, 1); }
+
+vec2 hiz_texel(int level, ivec2 cell) {
+    int width = hiz_level_width(level);
+    int height = hiz_level_height(level);
+    int offset = 0;
+    for (int current = 0; current < level; ++current) {
+        offset += hiz_level_width(current) * hiz_level_height(current);
+    }
+    int index = offset + clamp(cell.y, 0, height - 1) * width + clamp(cell.x, 0, width - 1);
+    return hzb.texels[index];
+}
+
+// Parametric interval during which the line `uv_start + delta * t` is inside the cell's UV
+// rectangle. Mirrors ssr_hiz_cell_interval() in ScreenSpace.cpp. `cell_size` is the number of
+// full-resolution pixels a cell at this level covers; the bounds are coverage-exact
+// `[cell * cell_size, min((cell + 1) * cell_size, full)) / full` so odd extents do not stretch
+// or misplace the last column/row.
+bool hiz_cell_interval(vec2 uv_start, vec2 delta, float t_min, float t_max, ivec2 cell,
+                       ivec2 full_extent, int cell_size, out float t0, out float t1) {
+    float enter = t_min;
+    float exit = t_max;
+    vec2 low = vec2(cell * cell_size) / vec2(full_extent);
+    vec2 high = vec2(min((cell + ivec2(1, 1)) * cell_size, full_extent)) / vec2(full_extent);
+    for (int axis = 0; axis < 2; ++axis) {
+        float start = uv_start[axis];
+        float step = delta[axis];
+        if (abs(step) < 1.0e-7) {
+            if (start < low[axis] || start > high[axis]) {
+                return false;
+            }
+            continue;
+        }
+        float first = (low[axis] - start) / step;
+        float second = (high[axis] - start) / step;
+        enter = max(enter, min(first, second));
+        exit = min(exit, max(first, second));
+    }
+    if (enter > exit) {
+        return false;
+    }
+    t0 = enter;
+    t1 = exit;
+    return true;
+}
+
+// The binary refinement shared by both paths. `low` is the last position known not to be a hit and
+// `high` the current candidate; the surface is assumed to be in front of the ray as t grows.
+float refine_crossing(vec2 uv_start, vec2 delta, vec3 origin, vec3 direction, float max_distance,
+                      float low, float high, ivec2 full_size, int refine_steps) {
+    for (int refine = 0; refine < refine_steps; ++refine) {
+        float mid = (low + high) * 0.5;
+        float mid_depth = fetch_depth(uv_start + delta * mid, full_size);
+        if (mid_depth >= 0.999999) {
+            low = mid;
+            continue;
+        }
+        vec3 mid_hit = view_position_from_depth(uv_start + delta * mid, mid_depth);
+        vec3 mid_ray = origin + direction * (max_distance * mid);
+        if (mid_hit.z > mid_ray.z) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    return high;
+}
+
+// The original uniform march. Kept as the fallback and as the mip-0 point test.
+bool trace_linear_ray(vec2 uv_start, vec2 delta, vec3 origin, vec3 direction, float max_distance,
+                      float t_begin, float t_end, ivec2 full_size, int steps, int refine_steps,
+                      out float hit_t) {
+    float previous_t = t_begin;
+    for (int index = 1; index <= steps; ++index) {
+        float t = t_begin + (t_end - t_begin) * (float(index) / float(steps));
+        vec2 sample_uv = uv_start + delta * t;
+        float sample_depth = fetch_depth(sample_uv, full_size);
+        if (sample_depth >= 0.999999) {
+            previous_t = t;
+            continue;
+        }
+        vec3 hit_position = view_position_from_depth(sample_uv, sample_depth);
+        vec3 ray_position = origin + direction * (max_distance * t);
+        float delta_z = hit_position.z - ray_position.z;
+        if (delta_z <= 0.0 || delta_z > p.params0.y) {
+            previous_t = t;
+            continue;
+        }
+        hit_t = refine_crossing(uv_start, delta, origin, direction, max_distance, previous_t, t,
+                                full_size, refine_steps);
+        return true;
+    }
+    return false;
+}
+
+// Coarse-to-fine traversal over the min/max pyramid. Terminates when the ray leaves the clipped
+// interval, when a verified level-0 hit is found, or after `params6.z` cells (never more than
+// kSsrHzbMaxCells).
+bool trace_hiz_ray(vec2 uv_start, vec2 delta, vec3 origin, vec3 direction, float max_distance,
+                   float t_begin, float t_end, ivec2 full_size, int steps, int refine_steps,
+                   out float hit_t) {
+    int levels = int(p.params5.w);
+    if (levels <= 0) {
+        return false;
+    }
+    int max_cells = clamp(int(p.params6.z), 1, kSsrHzbMaxCells);
+    int level = clamp(int(p.params6.y), 0, levels - 1);
+    float thickness = p.params0.y;
+    float near_plane = p.params2.z;
+    float far_plane = p.params2.w;
+    float t = t_begin;
+
+    for (int iteration = 0; iteration < kSsrHzbMaxCells; ++iteration) {
+        if (iteration >= max_cells || t >= t_end) {
+            break;
+        }
+        vec2 uv = uv_start + delta * t;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+            break;
+        }
+        int extent_x = hiz_level_width(level);
+        int extent_y = hiz_level_height(level);
+        // A level cell covers `(half_mip0 ? 2 : 1) << level` full-resolution pixels. Pick it from
+        // the full pixel and use coverage-exact bounds so the last odd column/row is not stretched.
+        ivec2 full_extent = ivec2(p.viewport.xy);
+        int cell_size = (p.params6.x > 0.5 ? 2 : 1) << level;
+        ivec2 full_pixel = clamp(ivec2(uv * vec2(full_extent)), ivec2(0, 0),
+                                 full_extent - ivec2(1, 1));
+        ivec2 cell = clamp(full_pixel / cell_size, ivec2(0, 0),
+                           ivec2(extent_x - 1, extent_y - 1));
+        float t0;
+        float t1;
+        if (!hiz_cell_interval(uv_start, delta, t, t_end, cell, full_extent, cell_size, t0,
+                               t1)) {
+            t = min(t + 1.0e-5, t_end);
+            continue;
+        }
+
+        vec2 cell_bounds = hiz_texel(level, cell);
+        // (1, 0) means incomplete or empty: never treat it as "no geometry" because a partially
+        // covered cell may still hide the occluder the ray is looking for. Refine instead.
+        bool unknown = !(cell_bounds.y > 0.0);
+        bool candidate = false;
+        if (!unknown) {
+            float near_z = -linearize_depth(cell_bounds.x, near_plane, far_plane);
+            float far_z = -linearize_depth(cell_bounds.y, near_plane, far_plane);
+            float ray_z0 = origin.z + direction.z * (max_distance * t0);
+            float ray_z1 = origin.z + direction.z * (max_distance * t1);
+            // A hit needs 0 < surface_z - ray_z <= thickness somewhere in [t0, t1].
+            candidate = (near_z > ray_z1) && (far_z < ray_z0 + thickness);
+        }
+
+        if (level > 0 && (unknown || candidate)) {
+            --level;
+            continue;
+        }
+
+        if (level == 0 && (unknown || candidate)) {
+            // A level-0 cell covers at most 2 x 2 full-resolution pixels (half mip 0), so a small
+            // deterministic sub-sample of the cell interval is enough to find a thin occluder
+            // that falls between two uniform linear-march steps. Each tap uses the same point and
+            // thickness rule as the linear march; a tap that hits is refined with the same binary
+            // search, so no unverified crossing is accepted.
+            int taps = max(refine_steps, 1) + 1;
+            // Never sample a wide cell more coarsely than the linear march would: when the cell
+            // interval is longer than one uniform step (a ray projected to (nearly) a point, for
+            // example) use the linear tap count instead.
+            float linear_step = (t_end - t_begin) / float(max(steps, 1));
+            if (t1 - t > linear_step) {
+                taps = max(taps, steps);
+            }
+            float last_t = t;
+            for (int tap = 1; tap <= taps; ++tap) {
+                float sample_t = t + (t1 - t) * (float(tap) / float(taps));
+                if (sample_t > t_end) {
+                    break;
+                }
+                vec2 sample_uv = uv_start + delta * sample_t;
+                float sample_depth = fetch_depth(sample_uv, full_size);
+                if (!(sample_depth > 0.0) || sample_depth >= 0.999999) {
+                    last_t = sample_t;
+                    continue;
+                }
+                vec3 hit_position = view_position_from_depth(sample_uv, sample_depth);
+                vec3 ray_position = origin + direction * (max_distance * sample_t);
+                float delta_z = hit_position.z - ray_position.z;
+                if (delta_z > 0.0 && delta_z <= thickness) {
+                    hit_t = refine_crossing(uv_start, delta, origin, direction, max_distance,
+                                            max(last_t, t_begin), sample_t, full_size,
+                                            refine_steps);
+                    return true;
+                }
+                last_t = sample_t;
+            }
+        }
+
+        t = min(max(t1, t + 1.0e-5), t_end);
+        if (level + 1 < levels) {
+            ++level;
+        }
+    }
+    return false;
+}
+
+// 8x8 tile classifier over the full-resolution depth/normal/velocity inputs. Mirrors
+// ssr_tile_stats() + ssr_classify_tile() in ScreenSpace.cpp.
+int ssr_tile_class(ivec2 full_pixel) {
+    ivec2 full = ivec2(p.viewport.xy);
+    ivec2 origin = (full_pixel / kSsrTileSize) * kSsrTileSize;
+    int count = 0;
+    int sky = 0;
+    int normal_count = 0;
+    bool first_depth = true;
+    float minimum = 0.0;
+    float maximum = 0.0;
+    vec3 normal_sum = vec3(0.0);
+    float maximum_velocity = 0.0;
+    for (int y = 0; y < kSsrTileSize; ++y) {
+        for (int x = 0; x < kSsrTileSize; ++x) {
+            ivec2 pixel = min(origin + ivec2(x, y), full - ivec2(1, 1));
+            ++count;
+            float depth = texelFetch(depth_tex, pixel, 0).r;
+            if (depth >= 0.999999) {
+                ++sky;
+            } else {
+                float linear = linearize_depth(depth, p.params2.z, p.params2.w);
+                if (first_depth) {
+                    minimum = linear;
+                    maximum = linear;
+                    first_depth = false;
+                } else {
+                    minimum = min(minimum, linear);
+                    maximum = max(maximum, linear);
+                }
+            }
+            if (p.params3.x > 0.5) {
+                vec3 normal = load_normal(pixel);
+                float squared = dot(normal, normal);
+                if (squared > 1.0e-12 && !isnan(squared) && !isinf(squared)) {
+                    normal_sum += normal * inversesqrt(squared);
+                    ++normal_count;
+                }
+            }
+            if (p.params9.w > 0.5) {
+                vec2 velocity = texelFetch(velocity_tex, pixel, 0).rg;
+                if (!any(isnan(velocity)) && !any(isinf(velocity))) {
+                    maximum_velocity = max(maximum_velocity, length(velocity));
+                }
+            }
+        }
+    }
+    float coherence =
+        normal_count > 0 ? min(length(normal_sum) / float(normal_count), 1.0) : 1.0;
+    float sky_fraction = float(sky) / float(max(count, 1));
+    if (sky_fraction >= p.params9.y) {
+        return 0;
+    }
+    float relative_range = (maximum - minimum) / max(minimum, 1.0e-3);
+    bool planar = coherence >= p.params9.x && relative_range <= p.params8.w &&
+                  maximum_velocity <= p.params9.z;
+    return planar ? 1 : 2;
+}
+
+float cone_radius_uv(float roughness, float t, out float extra_thickness) {
+    float resolution_scale = p.viewport.y / 720.0;
+    float radius_px =
+        max(p.params7.z + roughness * p.params7.w + t * p.params8.x, 0.0) * resolution_scale;
+    extra_thickness = p.params8.y * radius_px * (max(p.params0.x, 0.01) / p.viewport.y);
+    return radius_px / p.viewport.y;
+}
+
+// Fixed deterministic footprint around one candidate. The centre already failed the strict
+// thickness rule; the first tap in the fixed order that lands inside `thickness + extra` wins.
+bool cone_tap_hit(vec2 candidate_uv, float t, vec3 origin, vec3 direction, float max_distance,
+                  float roughness, out vec2 hit_uv) {
+    float extra_thickness = 0.0;
+    float radius_uv = cone_radius_uv(roughness, t, extra_thickness);
+    if (!(radius_uv > 0.0)) {
+        return false;
+    }
+    ivec2 full_size = ivec2(p.viewport.xy);
+    vec3 ray = origin + direction * (max_distance * t);
+    float maximum_delta = p.params0.y + extra_thickness;
+    for (int index = 0; index < 16; ++index) {
+        vec2 uv = clamp(candidate_uv + kSsrConeTaps[index] * radius_uv, vec2(0.0), vec2(1.0));
+        float depth = fetch_depth(uv, full_size);
+        if (!(depth > 0.0) || depth >= 0.999999) {
+            continue;
+        }
+        vec3 surface = view_position_from_depth(uv, depth);
+        float delta_z = surface.z - ray.z;
+        if (delta_z > 0.0 && delta_z <= maximum_delta) {
+            hit_uv = uv;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Linear march with the cone footprint. Same centre test and refinement as trace_linear_ray.
+bool trace_linear_ray_cone(vec2 uv_start, vec2 delta, vec3 origin, vec3 direction,
+                           float max_distance, float t_begin, float t_end, ivec2 full_size,
+                           int steps, int refine_steps, float roughness, bool apply_taps,
+                           out float hit_t, out vec2 hit_uv) {
+    float previous_t = t_begin;
+    for (int index = 1; index <= steps; ++index) {
+        float t = t_begin + (t_end - t_begin) * (float(index) / float(steps));
+        vec2 sample_uv = uv_start + delta * t;
+        float sample_depth = fetch_depth(sample_uv, full_size);
+        if (sample_depth > 0.0 && sample_depth < 0.999999) {
+            vec3 hit_position = view_position_from_depth(sample_uv, sample_depth);
+            vec3 ray_position = origin + direction * (max_distance * t);
+            float delta_z = hit_position.z - ray_position.z;
+            if (delta_z > 0.0 && delta_z <= p.params0.y) {
+                hit_t = refine_crossing(uv_start, delta, origin, direction, max_distance,
+                                        previous_t, t, full_size, refine_steps);
+                hit_uv = uv_start + delta * hit_t;
+                return true;
+            }
+            if (apply_taps && cone_tap_hit(sample_uv, t, origin, direction, max_distance, roughness,
+                                            hit_uv)) {
+                hit_t = t;
+                return true;
+            }
+        } else if (apply_taps && cone_tap_hit(sample_uv, t, origin, direction, max_distance,
+                                               roughness, hit_uv)) {
+            hit_t = t;
+            return true;
+        }
+        previous_t = t;
+    }
+    return false;
+}
+
+// Hi-Z traversal with the cone footprint at level-0 candidates. The coarse test is unchanged: a
+// cell that cannot contain the centre ray is skipped even if a cone tap might reach outside it.
+bool trace_hiz_ray_cone(vec2 uv_start, vec2 delta, vec3 origin, vec3 direction,
+                        float max_distance, float t_begin, float t_end, ivec2 full_size,
+                        int steps, int refine_steps, float roughness, bool apply_taps,
+                        out float hit_t, out vec2 hit_uv) {
+    int levels = int(p.params5.w);
+    if (levels <= 0) {
+        return false;
+    }
+    int max_cells = clamp(int(p.params6.z), 1, kSsrHzbMaxCells);
+    int level = clamp(int(p.params6.y), 0, levels - 1);
+    float thickness = p.params0.y;
+    float near_plane = p.params2.z;
+    float far_plane = p.params2.w;
+    float t = t_begin;
+
+    for (int iteration = 0; iteration < kSsrHzbMaxCells; ++iteration) {
+        if (iteration >= max_cells || t >= t_end) {
+            break;
+        }
+        vec2 uv = uv_start + delta * t;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+            break;
+        }
+        int extent_x = hiz_level_width(level);
+        int extent_y = hiz_level_height(level);
+        ivec2 full_extent = ivec2(p.viewport.xy);
+        int cell_size = (p.params6.x > 0.5 ? 2 : 1) << level;
+        ivec2 full_pixel = clamp(ivec2(uv * vec2(full_extent)), ivec2(0, 0),
+                                 full_extent - ivec2(1, 1));
+        ivec2 cell = clamp(full_pixel / cell_size, ivec2(0, 0),
+                           ivec2(extent_x - 1, extent_y - 1));
+        float t0;
+        float t1;
+        if (!hiz_cell_interval(uv_start, delta, t, t_end, cell, full_extent, cell_size, t0,
+                               t1)) {
+            t = min(t + 1.0e-5, t_end);
+            continue;
+        }
+
+        vec2 cell_bounds = hiz_texel(level, cell);
+        bool unknown = !(cell_bounds.y > 0.0);
+        bool candidate = false;
+        if (!unknown) {
+            float near_z = -linearize_depth(cell_bounds.x, near_plane, far_plane);
+            float far_z = -linearize_depth(cell_bounds.y, near_plane, far_plane);
+            float ray_z0 = origin.z + direction.z * (max_distance * t0);
+            float ray_z1 = origin.z + direction.z * (max_distance * t1);
+            candidate = (near_z > ray_z1) && (far_z < ray_z0 + thickness);
+        }
+
+        if (level > 0 && (unknown || candidate)) {
+            --level;
+            continue;
+        }
+
+        if (level == 0 && (unknown || candidate)) {
+            int taps = max(refine_steps, 1) + 1;
+            float linear_step = (t_end - t_begin) / float(max(steps, 1));
+            if (t1 - t > linear_step) {
+                taps = max(taps, steps);
+            }
+            float last_t = t;
+            for (int tap = 1; tap <= taps; ++tap) {
+                float sample_t = t + (t1 - t) * (float(tap) / float(taps));
+                if (sample_t > t_end) {
+                    break;
+                }
+                vec2 sample_uv = uv_start + delta * sample_t;
+                float sample_depth = fetch_depth(sample_uv, full_size);
+                if (sample_depth > 0.0 && sample_depth < 0.999999) {
+                    vec3 hit_position = view_position_from_depth(sample_uv, sample_depth);
+                    vec3 ray_position = origin + direction * (max_distance * sample_t);
+                    float delta_z = hit_position.z - ray_position.z;
+                    if (delta_z > 0.0 && delta_z <= thickness) {
+                        hit_t = refine_crossing(uv_start, delta, origin, direction, max_distance,
+                                                max(last_t, t_begin), sample_t, full_size,
+                                                refine_steps);
+                        hit_uv = uv_start + delta * hit_t;
+                        return true;
+                    }
+                    if (apply_taps && cone_tap_hit(sample_uv, sample_t, origin, direction,
+                                                    max_distance, roughness, hit_uv)) {
+                        hit_t = sample_t;
+                        return true;
+                    }
+                } else if (apply_taps && cone_tap_hit(sample_uv, sample_t, origin, direction,
+                                                       max_distance, roughness, hit_uv)) {
+                    hit_t = sample_t;
+                    return true;
+                }
+                last_t = sample_t;
+            }
+        }
+
+        t = min(max(t1, t + 1.0e-5), t_end);
+        if (level + 1 < levels) {
+            ++level;
+        }
+    }
+    return false;
+}
+
+void main() {
+    ivec2 half_size = ivec2(p.viewport.zw);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= half_size.x || pixel.y >= half_size.y) {
+        return;
+    }
+
+    vec2 full_size = p.viewport.xy;
+    ivec2 full_pixel = min(pixel * 2 + ivec2(1, 1), ivec2(full_size) - ivec2(1, 1));
+    // Deterministic sub-pixel offset supplied by the temporal accumulator. Zero when temporal
+    // accumulation is off, so the fresh-trace image is unchanged. The jittered UV starts the ray;
+    // depth/normal/material still come from the nearest full-res pixel.
+    vec2 jitter = p.params4.w > 0.5 ? p.params4.xy : vec2(0.0);
+    vec2 uv = (vec2(full_pixel) + 0.5 + jitter * 2.0) / full_size;
+    ivec2 sample_pixel = clamp(ivec2(uv * full_size), ivec2(0, 0), ivec2(full_size) - ivec2(1, 1));
+    bool cone = p.params7.x > 0.5;
+    int tile_class = 2;
+    if (cone) {
+        tile_class = ssr_tile_class(sample_pixel);
+        // Store the enum exactly as the byte value (1 = planar, 2 = complex) so a readback can
+        // compare it without a float->unorm round trip.
+        imageStore(out_classification, pixel, vec4(float(tile_class) / 255.0, 0.0, 0.0, 1.0));
+    }
+    float depth = texelFetch(depth_tex, sample_pixel, 0).r;
+    if (depth >= 0.999999) {
+        imageStore(out_reflection, pixel, vec4(0.0));
+        return;
+    }
+
+    vec3 view_position = view_position_from_depth(uv, depth);
+    vec3 normal = p.params3.x > 0.5 ? load_normal(sample_pixel)
+                                    : reconstructed_normal(sample_pixel, view_position);
+    // A degenerate/NaN normal is a confidence-0 miss: tracing with a reflection of the view
+    // direction would fabricate a hit from no surface.
+    if (!(dot(normal, normal) > 1.0e-8)) {
+        imageStore(out_reflection, pixel, vec4(0.0));
+        return;
+    }
+    float roughness = p.params3.y > 0.5 ? texelFetch(material_tex, sample_pixel, 0).r
+                                        : p.params0.w;
+
+    vec3 view_direction = safe_normalize(view_position, vec3(0.0, 0.0, -1.0));
+    vec3 reflection_direction = reflect(view_direction, normal);
+    if (dot(reflection_direction, normal) < 0.0) {
+        reflection_direction = reflect(reflection_direction, normal);
+    }
+
+    if (roughness >= p.params0.z) {
+        imageStore(out_reflection, pixel, vec4(fallback_color(reflection_direction, roughness), 0.0));
+        return;
+    }
+
+    // Bias the origin along the normal so the first step never re-intersects the source surface.
+    vec3 origin = view_position + normal * (p.params0.y * 0.5 + 0.005);
+    float max_distance = max(p.params0.x, 0.01);
+    vec3 end = origin + reflection_direction * max_distance;
+    // Clip the ray at the near plane.
+    if (end.z > -p.params2.z) {
+        float denominator = end.z - origin.z;
+        if (abs(denominator) < 1.0e-6) {
+            imageStore(out_reflection, pixel, vec4(fallback_color(reflection_direction, roughness), 0.0));
+            return;
+        }
+        float t = clamp((-p.params2.z - origin.z) / denominator, 0.0, 1.0);
+        end = origin + reflection_direction * max_distance * t;
+        max_distance *= t;
+    }
+    if (max_distance <= 1.0e-4) {
+        imageStore(out_reflection, pixel, vec4(fallback_color(reflection_direction, roughness), 0.0));
+        return;
+    }
+
+    vec2 uv_start = project_view_position(origin);
+    vec2 uv_end = project_view_position(end);
+    vec2 delta = uv_end - uv_start;
+
+    // Clip the UV segment to [0,1]^2; reflections leaving the screen fade out with confidence 0.
+    float t_begin = 0.0;
+    float t_end = 1.0;
+    for (int axis = 0; axis < 2; ++axis) {
+        float start = axis == 0 ? uv_start.x : uv_start.y;
+        float step = axis == 0 ? delta.x : delta.y;
+        if (abs(step) < 1.0e-7) {
+            if (start < 0.0 || start > 1.0) {
+                imageStore(out_reflection, pixel,
+                           vec4(fallback_color(reflection_direction, roughness), 0.0));
+                return;
+            }
+            continue;
+        }
+        float first = (0.0 - start) / step;
+        float second = (1.0 - start) / step;
+        t_begin = max(t_begin, min(first, second));
+        t_end = min(t_end, max(first, second));
+    }
+    if (t_begin >= t_end) {
+        imageStore(out_reflection, pixel, vec4(fallback_color(reflection_direction, roughness), 0.0));
+        return;
+    }
+
+    int steps = max(int(p.params2.x), 1);
+    int refine_steps = max(int(p.params2.y), 0);
+    ivec2 full_pixels = ivec2(full_size);
+    bool hit = false;
+    float hit_t = 0.0;
+    vec2 hit_uv = vec2(0.0);
+    if (cone) {
+        bool apply_taps = tile_class != 0;
+        int cone_steps = steps;
+        if (tile_class == 1) {
+            cone_steps = clamp(int(round(float(steps) * clamp(p.params8.z, 0.0, 1.0))), 4, steps);
+        }
+        if (tile_class == 2 && p.params5.x > 0.5) {
+            hit = trace_hiz_ray_cone(uv_start, delta, origin, reflection_direction, max_distance,
+                                     t_begin, t_end, full_pixels, steps, refine_steps, roughness,
+                                     apply_taps, hit_t, hit_uv);
+        } else {
+            hit = trace_linear_ray_cone(uv_start, delta, origin, reflection_direction,
+                                        max_distance, t_begin, t_end, full_pixels, cone_steps,
+                                        refine_steps, roughness, apply_taps, hit_t, hit_uv);
+        }
+    } else if (p.params5.x > 0.5) {
+        hit = trace_hiz_ray(uv_start, delta, origin, reflection_direction, max_distance, t_begin,
+                            t_end, full_pixels, steps, refine_steps, hit_t);
+    } else {
+        hit = trace_linear_ray(uv_start, delta, origin, reflection_direction, max_distance, t_begin,
+                               t_end, full_pixels, steps, refine_steps, hit_t);
+    }
+
+    if (!hit) {
+        imageStore(out_reflection, pixel, vec4(fallback_color(reflection_direction, roughness), 0.0));
+        return;
+    }
+
+    if (!cone) {
+        hit_uv = uv_start + delta * hit_t;
+    }
+    float margin = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
+    float edge_fade = smoothstep01(0.0, max(p.params1.y, 1.0e-4), margin);
+    float distance_fade =
+        p.params1.z <= 0.0
+            ? 1.0
+            : 1.0 - smoothstep01(1.0 - clamp(p.params1.z, 0.0, 1.0), 1.0, hit_t);
+    float roughness_fade = clamp(1.0 - roughness / max(p.params0.z, 1.0e-3), 0.0, 1.0);
+    float confidence = clamp(edge_fade * distance_fade * roughness_fade, 0.0, 1.0);
+
+    vec3 color = textureLod(scene_tex, hit_uv, 0.0).rgb;
+    imageStore(out_reflection, pixel, vec4(color, confidence));
+}

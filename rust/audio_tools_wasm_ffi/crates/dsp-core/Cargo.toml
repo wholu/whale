@@ -1,0 +1,15 @@
+[package]
+name = "whale-dsp-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "no_std allocation-free DSP core: realtime mixer, spatial pan, CRC-32, stored-block gzip, wasm-safe C exports"
+license-file = "../../../../LICENSE"
+publish = false
+
+[lib]
+name = "whale_dsp_core"
+path = "src/lib.rs"
+
+# Zero external dependencies: offline-safe, and the whole crate is #![no_std].
+[dependencies]

@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "scene": "neutral",
+  "camera": {
+    "position": [
+      0.0,
+      2.4,
+      8.0
+    ],
+    "forward": [
+      0.0,
+      -0.15931820661424598,
+      -0.9872272833756269
+    ],
+    "fov_y_degrees": 55.0,
+    "near": 0.1,
+    "far": 2000.0
+  },
+  "sun": {
+    "hours": 10.0,
+    "latitude_degrees": 35.0,
+    "declination_degrees": 0.0,
+    "direction": [
+      0.5,
+      0.7094064799162225,
+      0.496731764892154
+    ],
+    "color": [
+      0.9110708667740129,
+      0.8136019553634732,
+      0.6782134600803419
+    ],
+    "illuminance": 17.815131750872226,
+    "direct_intensity": 2.5052419782374518,
+    "elevation_degrees": 45.18664540167447,
+    "azimuth_degrees": 134.81213059155925,
+    "ev100": -0.014893753668798533,
+    "exposure": 1.010377035191936
+  },
+  "tonemap": {
+    "operator": "aces",
+    "exposure": 1.010377035191936,
+    "white_point": 1.0
+  },
+  "sky": {
+    "top_color": [
+      0.2,
+      0.36,
+      0.7
+    ],
+    "horizon_color": [
+      0.62,
+      0.72,
+      0.86
+    ],
+    "ground_bottom_color": [
+      0.16,
+      0.15,
+      0.14
+    ],
+    "ground_horizon_color": [
+      0.62,
+      0.72,
+      0.86
+    ],
+    "sun_angle_max_degrees": 20.0,
+    "sun_curve": 0.15
+  }
+}

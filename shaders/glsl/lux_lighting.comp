@@ -1,0 +1,342 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Lux: budgeted stochastic evaluation of the R2 clustered local lights.
+//
+// One 8x8 invocation group per pixel tile. The shader reconstructs the world position from the
+// GBuffer depth exactly like deferred_light.comp, finds the pixel's cluster with the R2 slice
+// mapping, and evaluates at most `lux.sampling.y` lights:
+//
+//   * cluster list <= budget: all candidates are evaluated exactly (no noise);
+//   * otherwise: one stratified sample per slice of the importance CDF, reseeded per frame.
+//
+// Ordering contract: the uploaded light buffer is sorted by a stable content key (the sample calls
+// lux::canonical_light_order()). The R2 culler writes index lists in ascending buffer order, so the
+// CDF walk here is already canonical and a permuted caller array produces the same sample stream.
+// The local shadow visibility is applied per selected light after the BRDF evaluation, so sampling
+// never moves a shadow term from one light to another.
+//
+// The output is the local-light estimate only. The resolve pass denoises it and adds it to the
+// base deferred image. Directional lighting, IBL and sky stay in the base pass, so this pass is
+// additive and the feature-off path never runs it.
+//
+// Set layout (mirrored in engine/renderer/include/whale/renderer/Lux.h):
+//   set 0: 0 LuxParams, 1 ClusterGrid, 2 lights, 3 ranges, 4 indices, 5 IES atlas,
+//          6 light-function records, 7 light-function atlas
+//   set 1: 0 albedo, 1 normal, 2 material, 3 depth
+//   set 2: 0 raw local-lighting storage image (rgba16f)
+//   set 3: local-light shadow pages (uniforms, page records, light records, depth atlas)
+
+#include "brdf.glsl"
+#include "ies_profile.glsl"
+#include "light_function.glsl"
+#include "local_shadow.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform LuxParams {
+    mat4 inv_view_projection;
+    mat4 view;
+    mat4 inv_view;
+    vec4 camera_position; // xyz = position, w = shadow path (0 none, 1 cascaded, 2 paged)
+    vec4 grid;            // x tiles, y tiles, z slices, w light count
+    vec4 viewport;        // x width, y height, z slice scale, w slice bias
+    vec4 sampling;        // x light count, y budget, z seed, w frame index
+    vec4 tuning;          // x firefly clamp, y history alpha, z debug mode, w history valid
+    vec4 resolution;      // x width, y height, z 1/width, w 1/height
+} lux;
+
+layout(set = 0, binding = 1, std140) uniform ClusterGridBlock {
+    vec4 grid;
+    vec4 viewport;
+    vec4 depth;
+    vec4 counts;
+} cluster;
+
+struct ClusterLight {
+    vec4 position_range;  // view-space position, w range
+    vec4 direction_kind;  // view-space spot axis, w kind (0 point, 1 spot)
+    vec4 color_intensity; // rgb colour, w intensity
+    vec4 spot;            // x cos(inner), y cos(outer), z shadow index, w IES atlas slot
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer LightBuffer {
+    ClusterLight lights[];
+} light_buffer;
+
+layout(set = 0, binding = 3, std430) readonly buffer RangeBuffer {
+    uvec2 ranges[];
+} range_buffer;
+
+layout(set = 0, binding = 4, std430) readonly buffer IndexBuffer {
+    uint indices[];
+} index_buffer;
+
+layout(set = 1, binding = 0) uniform sampler2D gbuffer_albedo;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_material;
+layout(set = 1, binding = 3) uniform sampler2D gbuffer_depth;
+
+layout(set = 2, binding = 0, rgba16f) uniform image2D raw_output;
+
+const uint kMaxLightsPerCluster = 64u;
+
+float luminance(vec3 value) {
+    return dot(value, vec3(0.2126, 0.7152, 0.0722));
+}
+
+uint rng_hash(uint seed, uint frame, uint pixel, uint stratum) {
+    uint state = seed ^ (frame * 0x9E3779B9u) ^ (pixel * 0x85EBCA6Bu) ^ (stratum * 0xC2B2AE35u);
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rng_unit(uint seed, uint frame, uint pixel, uint stratum) {
+    return float(rng_hash(seed, frame, pixel, stratum)) * (1.0 / 4294967296.0);
+}
+
+// Truncating tile math and clamped slice mapping, twin of cluster::find_cluster().
+uint cluster_index_for(ivec2 coord, float view_depth) {
+    int tiles_x = int(cluster.grid.x);
+    int tiles_y = int(cluster.grid.y);
+    int slices = int(cluster.grid.z);
+    int tile_x = clamp(int((float(coord.x) + 0.5) * cluster.grid.x / cluster.viewport.x), 0, tiles_x - 1);
+    int tile_y = clamp(int((float(coord.y) + 0.5) * cluster.grid.y / cluster.viewport.y), 0, tiles_y - 1);
+    float slice_f = floor(log(max(view_depth, 1.0e-4)) * cluster.viewport.z + cluster.viewport.w);
+    int slice = clamp(int(slice_f), 0, slices - 1);
+    return uint(tile_x + tile_y * tiles_x + slice * tiles_x * tiles_y);
+}
+
+vec3 view_to_world_position(vec3 view_position) {
+    return (lux.inv_view * vec4(view_position, 1.0)).xyz;
+}
+
+bool light_reaches_surface(const ClusterLight light, vec3 world, vec3 normal, out vec3 to_light,
+                           out float no_l) {
+    vec3 view_to_light = light.position_range.xyz - (lux.view * vec4(world, 1.0)).xyz;
+    float distance_squared = max(dot(view_to_light, view_to_light), 1.0e-4);
+    float distance = sqrt(distance_squared);
+    vec3 l_view = view_to_light / max(distance, 1.0e-4);
+    vec3 l_world = normalize(mat3(lux.inv_view) * l_view);
+    to_light = l_world;
+    no_l = saturate(dot(normal, l_world));
+    if (no_l <= 0.0 || distance >= light.position_range.w) {
+        return false;
+    }
+    if (light.direction_kind.w > 0.5) {
+        vec3 axis = normalize(mat3(lux.inv_view) * light.direction_kind.xyz);
+        float cos_angle = dot(-l_world, axis);
+        if (smoothstep(light.spot.y, light.spot.x, cos_angle) <= 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+vec3 light_illuminance(const ClusterLight light, vec3 world, vec3 l_world, float no_l,
+                       uint light_index) {
+    vec3 light_view = light.position_range.xyz;
+    vec3 light_world = view_to_world_position(light_view);
+    vec3 world_view = (lux.view * vec4(world, 1.0)).xyz;
+    vec3 delta = light_view - world_view;
+    float distance_squared = max(dot(delta, delta), 1.0e-4);
+    float distance = sqrt(distance_squared);
+    float range = max(light.position_range.w, 1.0e-3);
+    float radial = saturate(1.0 - pow(distance / range, 4.0));
+    radial *= radial;
+    float spot = 1.0;
+    vec3 axis = vec3(0.0, -1.0, 0.0);
+    if (light.direction_kind.w > 0.5) {
+        axis = normalize(mat3(lux.inv_view) * light.direction_kind.xyz);
+        spot = smoothstep(light.spot.y, light.spot.x, dot(-l_world, axis));
+    }
+    // IES profiles are applied to the light colour exactly where the reference applies them:
+    // before the BRDF and before the importance weight. Zero slot means no profile.
+    float profile = 1.0;
+    if (light.spot.w >= 0.5) {
+        profile = ies_profile_multiplier(world, light_world, axis, light.spot.w);
+    }
+    // Light functions scale the masked light colour after range, cone and profile terms, so the
+    // exact path and the importance weight see the same multiplier. Zero slot returns 1.
+    float function = light_function_multiplier(world, lux.camera_position.xyz, light_index);
+    return light.color_intensity.rgb *
+           (light.color_intensity.w * radial * spot * profile * function / distance_squared);
+}
+
+// Importance target, twin of lux::light_weight(). It is a loose radiance estimate, so the
+// sample/PDF ratio stays near one and the estimator has low variance.
+float light_weight(const ClusterLight light, vec3 world, vec3 normal, vec3 albedo, float metallic,
+                   vec3 f0, uint light_index) {
+    vec3 l;
+    float no_l;
+    if (!light_reaches_surface(light, world, normal, l, no_l)) {
+        return 0.0;
+    }
+    vec3 illuminance = light_illuminance(light, world, l, no_l, light_index);
+    float diffuse = luminance(albedo) * (1.0 - metallic) / PI;
+    float specular = 0.25 * (1.0 + luminance(f0));
+    return max(luminance(illuminance) * no_l * (diffuse + specular), 0.0);
+}
+
+vec3 evaluate_brdf(vec3 N, vec3 V, vec3 L, vec3 albedo, vec3 F0, float metallic, float roughness) {
+    vec3 to_light = V + L;
+    if (dot(to_light, to_light) < 1.0e-8) {
+        return vec3(0.0);
+    }
+    vec3 H = normalize(to_light);
+    float NoV = max(dot(N, V), 1.0e-4);
+    float NoL = saturate(dot(N, L));
+    float NoH = saturate(dot(N, H));
+    float VoH = saturate(dot(V, H));
+    if (NoL <= 0.0) {
+        return vec3(0.0);
+    }
+    float r = clamp_roughness(roughness);
+    float a2 = r * r * r * r;
+    float D = D_GGX(NoH, a2);
+    float Vis = V_SmithGGXCorrelated(NoV, NoL, a2);
+    vec3 F = F_Schlick(F0, VoH);
+    vec3 specular = F * (D * Vis);
+    vec3 f_no_v = F_Schlick(F0, NoV);
+    vec3 kD = (vec3(1.0) - f_no_v) * (1.0 - metallic);
+    vec3 diffuse = kD * albedo / PI;
+    return diffuse + specular;
+}
+
+vec3 evaluate_light(const ClusterLight light, vec3 world, vec3 N, vec3 V, vec3 albedo, vec3 F0,
+                    float metallic, float roughness, uint light_index) {
+    vec3 l;
+    float no_l;
+    if (!light_reaches_surface(light, world, N, l, no_l)) {
+        return vec3(0.0);
+    }
+    vec3 illuminance = light_illuminance(light, world, l, no_l, light_index);
+    return illuminance * no_l * evaluate_brdf(N, V, l, albedo, F0, metallic, roughness);
+}
+
+// Applies the local-light shadow record carried by `light.spot.z` to one light contribution.
+// A packed handle of 0 (no page or evicted) leaves the contribution untouched, so an unshadowed
+// frame is exactly the previous output. In debug mode the shadowed contribution becomes a
+// visibility heat colour instead of adding light.
+vec3 apply_local_shadow(const ClusterLight light, vec3 contribution, vec3 world, vec3 normal) {
+    vec3 light_world = view_to_world_position(light.position_range.xyz);
+    float n_dot_l = saturate(dot(normal, normalize(light_world - world)));
+    float visibility = local_shadow_visibility(world, normal, light.spot.z, light_world, n_dot_l);
+    if (local_shadow.params.w > 0.5) {
+        if (uint(max(light.spot.z, 0.0) + 0.5) == LOCAL_SHADOW_NONE) {
+            return contribution;
+        }
+        return local_shadow_debug_color(visibility) * 0.35;
+    }
+    return contribution * visibility;
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(raw_output);
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float depth = texelFetch(gbuffer_depth, coord, 0).r;
+    if (depth >= 1.0) {
+        imageStore(raw_output, coord, vec4(0.0));
+        return;
+    }
+
+    vec4 clip = lux.inv_view_projection * vec4(ndc, depth, 1.0);
+    vec3 world = clip.xyz / clip.w;
+    vec4 nrm = texelFetch(gbuffer_normal, coord, 0);
+    vec4 mat = texelFetch(gbuffer_material, coord, 0);
+    vec3 N = normalize(nrm.xyz);
+    vec3 albedo = texelFetch(gbuffer_albedo, coord, 0).rgb;
+    float roughness = saturate(mat.r);
+    float metallic = saturate(mat.g);
+    vec3 V = normalize(lux.camera_position.xyz - world);
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    float view_depth = -(lux.view * vec4(world, 1.0)).z;
+
+    uint cluster = cluster_index_for(coord, view_depth);
+    uvec2 range = range_buffer.ranges[cluster];
+    uint count = min(range.y, kMaxLightsPerCluster);
+    if (count == 0u) {
+        imageStore(raw_output, coord, vec4(0.0));
+        return;
+    }
+
+    uint budget = max(uint(lux.sampling.y + 0.5), 1u);
+    uint sample_count = min(count, budget);
+    uint pixel = uint(coord.y) * uint(size.x) + uint(coord.x);
+    uint seed = uint(lux.sampling.z + 0.5);
+    uint frame = uint(lux.sampling.w + 0.5);
+    float firefly_clamp = max(lux.tuning.x, 1.0);
+
+    vec3 result = vec3(0.0);
+    if (sample_count >= count) {
+        // No budget pressure: exact evaluation, identical to the CPU estimate_analytic path.
+        for (uint entry = 0u; entry < count; ++entry) {
+            uint light_index = index_buffer.indices[range.x + entry];
+            ClusterLight light = light_buffer.lights[light_index];
+            result += apply_local_shadow(light, evaluate_light(light, world, N, V, albedo, F0,
+                                                               metallic, roughness, light_index),
+                                         world, N);
+        }
+    } else {
+        float total_weight = 0.0;
+        for (uint entry = 0u; entry < count; ++entry) {
+            uint light_index = index_buffer.indices[range.x + entry];
+            total_weight += light_weight(light_buffer.lights[light_index], world, N, albedo, metallic,
+                                         F0, light_index);
+        }
+        if (total_weight > 0.0) {
+            float inv_samples = 1.0 / float(sample_count);
+            float stratum_mass = total_weight * inv_samples;
+            float sample_bound = firefly_clamp * stratum_mass;
+            uint emitted = 0u;
+            float cumulative = 0.0;
+            for (uint entry = 0u; entry < count && emitted < sample_count; ++entry) {
+                uint light_index = index_buffer.indices[range.x + entry];
+                ClusterLight light = light_buffer.lights[light_index];
+                float weight = light_weight(light, world, N, albedo, metallic, F0, light_index);
+                cumulative += weight;
+                while (emitted < sample_count) {
+                    float offset = (float(emitted) + rng_unit(seed, frame, pixel, emitted)) * stratum_mass;
+                    if (offset > cumulative) {
+                        break;
+                    }
+                    if (weight > 0.0) {
+                        vec3 contribution = evaluate_light(light, world, N, V, albedo, F0, metallic,
+                                                           roughness, light_index);
+                        contribution = apply_local_shadow(light, contribution, world, N);
+                        contribution *= total_weight / (float(sample_count) * weight);
+                        float sample_luminance = luminance(contribution);
+                        if (sample_luminance > sample_bound) {
+                            contribution *= sample_bound / max(sample_luminance, 1.0e-8);
+                        }
+                        result += contribution;
+                    }
+                    ++emitted;
+                }
+            }
+            // Float-tail guard: a stratum that lands exactly at total_weight is assigned to the
+            // last candidate, the same deterministic rule as the CPU estimator.
+            if (emitted < sample_count) {
+                uint light_index = index_buffer.indices[range.x + count - 1u];
+                ClusterLight light = light_buffer.lights[light_index];
+                result += apply_local_shadow(light, evaluate_light(light, world, N, V, albedo, F0,
+                                                                   metallic, roughness, light_index),
+                                             world, N) *
+                          (float(sample_count - emitted) / float(sample_count));
+            }
+        }
+    }
+
+    if (any(isnan(result)) || any(isinf(result))) {
+        result = vec3(0.0);
+    }
+    // Alpha carries the candidate count for the debug heat view (0..1 over 64 lights).
+    imageStore(raw_output, coord, vec4(result, float(count) / 64.0));
+}

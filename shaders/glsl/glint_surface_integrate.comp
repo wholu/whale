@@ -1,0 +1,91 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Glint L2 radiosity integration. Evaluates the four L1 SH coefficients of the four probes around
+// each quarter-resolution indirect texel and writes irradiance E **per channel** — the bounce keeps
+// its hue instead of collapsing to a channel-average luminance (docs/glint-diffuse.md section 9
+// recorded that limitation; the probe coefficients were always RGB, the collapse happened here).
+// The previous frame's value is blended by `sp.misc.x`, so a static scene converges without a
+// brightening feedback loop (the probe pass always reads the previous indirect buffer, which the
+// integration pass updates last).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "glint_surface.glsl"
+
+vec3 glint_sh_irradiance(uint base, vec3 normal, vec3 axis_u, vec3 axis_v) {
+    vec3 card_normal = cross(axis_u, axis_v);
+    float x = dot(normal, axis_u);
+    float y = dot(normal, axis_v);
+    float z = dot(normal, card_normal);
+    vec3 c0 = glint_probe_read(base, 0u);
+    vec3 c1 = glint_probe_read(base, 1u);
+    vec3 c2 = glint_probe_read(base, 2u);
+    vec3 c3 = glint_probe_read(base, 3u);
+    vec3 result = c0 * (GLINT_SURFACE_PI * 0.282095);
+    result += c1 * (2.0 * GLINT_SURFACE_PI / 3.0 * 0.488603 * y);
+    result += c2 * (2.0 * GLINT_SURFACE_PI / 3.0 * 0.488603 * z);
+    result += c3 * (2.0 * GLINT_SURFACE_PI / 3.0 * 0.488603 * x);
+    return max(result, vec3(0.0));
+}
+
+vec3 glint_probe_eval(uint card, uint px, uint py, vec3 normal, vec3 axis_u, vec3 axis_v,
+                      uint probes_per_axis) {
+    px = min(px, probes_per_axis - 1u);
+    py = min(py, probes_per_axis - 1u);
+    return glint_sh_irradiance(glint_probe_base(card, px, py), normal, axis_u, axis_v);
+}
+
+void main() {
+    uint card = gl_WorkGroupID.z;
+    if (card >= sp.counts.x) {
+        return;
+    }
+    if (glint_page_level(card) != 0u) {
+        return;
+    }
+    ivec2 texel = ivec2(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy);
+    if (texel.x >= int(GLINT_SURFACE_INDIRECT) || texel.y >= int(GLINT_SURFACE_INDIRECT)) {
+        return;
+    }
+    uint probes_per_axis = sp.tracing.y;
+    vec2 uv = (vec2(texel) + 0.5) / float(GLINT_SURFACE_INDIRECT);
+    vec2 coordinate = uv * float(probes_per_axis) - 0.5;
+    ivec2 base = ivec2(floor(coordinate));
+    vec2 f = coordinate - vec2(base);
+    vec3 normal = glint_card_normal(card);
+    vec3 axis_u = glint_card_axis_u(card);
+    vec3 axis_v = glint_card_axis_v(card);
+
+    vec3 e00 = glint_probe_eval(card, uint(max(base.x, 0)), uint(max(base.y, 0)), normal, axis_u,
+                                axis_v, probes_per_axis);
+    vec3 e10 = glint_probe_eval(card, uint(max(base.x + 1, 0)), uint(max(base.y, 0)), normal,
+                                axis_u, axis_v, probes_per_axis);
+    vec3 e01 = glint_probe_eval(card, uint(max(base.x, 0)), uint(max(base.y + 1, 0)), normal,
+                                axis_u, axis_v, probes_per_axis);
+    vec3 e11 = glint_probe_eval(card, uint(max(base.x + 1, 0)), uint(max(base.y + 1, 0)), normal,
+                                axis_u, axis_v, probes_per_axis);
+    vec3 top = mix(e00, e10, f.x);
+    vec3 bottom = mix(e01, e11, f.x);
+    vec3 irradiance = max(mix(top, bottom, f.y), vec3(0.0));
+
+    uint index = glint_indirect_index(card, uint(texel.x), uint(texel.y)) * 2u;
+    vec2 previous_rg = unpackHalf2x16(indirect.data[index]);
+    vec2 previous_bf = unpackHalf2x16(indirect.data[index + 1u]);
+    vec3 previous = max(vec3(previous_rg, previous_bf.x), vec3(0.0));
+    if (any(isnan(previous)) || any(isinf(previous))) {
+        previous = vec3(0.0);
+    }
+    // With the denoise pass enabled the integration writes raw E; the filter pass owns the
+    // spatial bilateral and temporal clamp. Without it the R12 fixed-alpha blend is unchanged.
+    bool denoise = (sp.counts.w & 8u) != 0u;
+    float alpha = denoise ? 1.0 : clamp(sp.misc.x, 0.0, 1.0);
+    vec3 value = mix(previous, vec3(irradiance), alpha);
+    if (any(isnan(value)) || any(isinf(value))) {
+        value = previous;
+    }
+    value = clamp(value, vec3(0.0), vec3(64.0));
+    indirect.data[index] = packHalf2x16(vec2(value.x, value.y));
+    indirect.data[index + 1u] = packHalf2x16(vec2(value.z, 0.0));
+}
+

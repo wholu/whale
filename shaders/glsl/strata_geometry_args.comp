@@ -1,0 +1,28 @@
+#version 450
+
+// Turns the compacted visible-cluster count into the single instanced draw
+// record used by the page geometry path:
+//   VkDrawIndirectCommand { indexCount, instanceCount, firstVertex, firstInstance }
+// One invocation; runs between strata.cull and the opaque pass.
+
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) readonly buffer VisibleCount {
+    uint visible_count;
+} counter;
+
+layout(std430, binding = 1) writeonly buffer GeometryArgs {
+    uint args[];
+} draw_args;
+
+layout(push_constant) uniform GeometryArgsPush {
+    uint index_count; // fixed cluster cap used by the vertex shader
+} pc;
+
+void main() {
+    draw_args.args[0] = pc.index_count;
+    draw_args.args[1] = counter.visible_count;
+    draw_args.args[2] = 0u;
+    draw_args.args[3] = 0u;
+    draw_args.args[4] = 0u;
+}

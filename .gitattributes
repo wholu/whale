@@ -1,0 +1,11 @@
+# Normalize text files, keep binaries untouched.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.spv binary
+*.bin binary
+*.exe binary
+*.dll binary
+*.lib binary
+*.pdb binary

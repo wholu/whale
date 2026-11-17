@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Glint L2 direct lighting into the card pages. One workgroup covers an 8 x 8 tile of one
+// card page. The sun term is the irradiance `sun_color * max(dot(N, L), 0)` with a box-proxy
+// shadow test; the indirect term is left to glint_surface_probe/integrate. Newly captured pages
+// seed their quarter-resolution indirect atlas from the L1 probe field, which is the documented
+// fallback until radiosity has converged.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "glint_surface.glsl"
+
+bool glint_card_is_newly_captured(uint card) {
+    uint count = min(sp.counts.y, 64u);
+    for (uint index = 0u; index < count; ++index) {
+        if (glint_capture_card(index) == card) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void main() {
+    uint card = gl_WorkGroupID.z;
+    if (card >= sp.counts.x) {
+        return;
+    }
+    uint level = glint_page_level(card);
+    uint physical = glint_page_physical(card);
+    if (level != 0u || physical == GLINT_SURFACE_INVALID) {
+        return;
+    }
+    ivec2 texel = ivec2(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy);
+    if (texel.x >= int(GLINT_SURFACE_PAGE) || texel.y >= int(GLINT_SURFACE_PAGE)) {
+        return;
+    }
+    uint base = glint_surface_base(physical, 0u, 0u, GLINT_SURFACE_PAGE);
+    uint x = uint(texel.x);
+    uint y = uint(texel.y);
+    uint w0 = glint_surface_word(base, GLINT_SURFACE_PAGE, x, y, 0u);
+    float validity = unpackUnorm4x8(w0).a;
+    if (validity <= 0.5) {
+        return;
+    }
+
+    vec2 uv = (vec2(texel) + 0.5) / float(GLINT_SURFACE_PAGE);
+    vec3 normal = glint_card_normal(card);
+    vec3 position = glint_card_position(card, uv, 0.0);
+    vec3 sun_direction = normalize(sp.sun_direction.xyz);
+    float no_l = max(dot(normal, sun_direction), 0.0);
+    bool shadowed = false;
+    if (no_l > 0.0) {
+        shadowed = glint_scene_occluded(position + normal * 0.02, sun_direction,
+                                        max(sp.ambient.w, 1.0));
+    }
+    vec3 direct = shadowed ? vec3(0.0) : sp.sun_color.rgb * no_l;
+    // Local lights (GIP-5): a lamp or an emissive proxy contributes direct irradiance too, which is
+    // what lets it bounce. Zero packed lights leaves `direct` exactly as before.
+    direct += glint_local_direct_irradiance(position + normal * 0.02, normal);
+    glint_surface_write(base, x, y, 3u, glint_encode_direct_lo(direct));
+    glint_surface_write(base, x, y, 4u, glint_encode_direct_hi(direct));
+
+    if (glint_card_is_newly_captured(card) && (x % 4u) == 0u && (y % 4u) == 0u) {
+        uint qx = x / 4u;
+        uint qy = y / 4u;
+        vec3 irradiance = glint_fallback_e_over_pi(position, normal) * GLINT_SURFACE_PI;
+        uint index = glint_indirect_index(card, qx, qy) * 2u;
+        indirect.data[index] = packHalf2x16(vec2(irradiance.x, irradiance.y));
+        indirect.data[index + 1u] = packHalf2x16(vec2(irradiance.z, 0.0));
+    }
+}
+

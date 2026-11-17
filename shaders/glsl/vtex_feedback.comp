@@ -1,0 +1,126 @@
+#version 450
+
+// Virtual texture feedback. One invocation per 16x16 screen tile. The tile
+// centre pixel is reprojected from the depth buffer onto the virtual-textured
+// plane, its screen-space UV derivatives select a mip, and the resolved virtual
+// page index is written to an Rgba8 request image (four raw bytes, little
+// endian). The CPU reads this image two frames later and turns the unique,
+// in-range pages into residency requests.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D depth_texture;
+layout(rgba8, set = 0, binding = 1) uniform writeonly image2D feedback_image;
+
+layout(set = 0, binding = 2, std140) uniform ViewParams {
+    mat4 inv_view_projection;
+    vec4 debug_flags;
+    vec4 sky_params;
+    vec4 sun_color;
+} view;
+
+layout(set = 0, binding = 3, std140) uniform VtexParams {
+    vec4 atlas_params;
+    vec4 table_params; // max pages x, mip count, tail mip, table rows
+    vec4 fallback;
+    vec4 stats;
+    vec4 feedback_plane_origin; // xyz origin, w tile pixels
+    vec4 feedback_plane_u;      // xyz axis per one UV unit
+    vec4 feedback_plane_v;
+    vec4 feedback_plane_normal;
+    vec4 feedback_target;       // xy feedback pixels, zw screen pixels
+    vec4 feedback_plane_bounds; // uv min xy, uv max zw
+    vec4 aniso_params;          // max taps, max aniso log2, enabled, unused
+    vec4 debug_params;          // view id, heat rows, heat mips, unused
+    vec4 mip_info[32]; // width, height, pages x, pages y
+    vec4 mip_meta[32]; // table row offset, first physical page, virtual offset, page count
+} vtex;
+
+bool surface_uv(ivec2 screen_pixel, out vec2 uv) {
+    const ivec2 size = ivec2(vtex.feedback_target.zw);
+    if (any(lessThan(screen_pixel, ivec2(0))) || any(greaterThanEqual(screen_pixel, size))) {
+        return false;
+    }
+    const float depth = texelFetch(depth_texture, screen_pixel, 0).r;
+    if (depth >= 0.999999) {
+        return false;
+    }
+    const vec2 ndc = vec2((float(screen_pixel.x) + 0.5) / float(size.x) * 2.0 - 1.0,
+                          1.0 - (float(screen_pixel.y) + 0.5) / float(size.y) * 2.0);
+    vec4 world = view.inv_view_projection * vec4(ndc, depth, 1.0);
+    world /= world.w;
+    const vec3 relative = world.xyz - vtex.feedback_plane_origin.xyz;
+    const vec3 normal = normalize(vtex.feedback_plane_normal.xyz);
+    if (abs(dot(relative, normal)) > 0.25) {
+        return false;
+    }
+    const vec3 axis_u = vtex.feedback_plane_u.xyz;
+    const vec3 axis_v = vtex.feedback_plane_v.xyz;
+    uv = vec2(dot(relative, axis_u) / max(dot(axis_u, axis_u), 1.0e-8),
+              dot(relative, axis_v) / max(dot(axis_v, axis_v), 1.0e-8));
+    // Each surface owns a rectangle in its plane. Two virtual-textured
+    // surfaces can therefore share a scene without aliasing feedback: a pixel
+    // that lands outside this rectangle is rejected even when it is close to
+    // the plane.
+    const vec4 bounds = vtex.feedback_plane_bounds;
+    if (uv.x < bounds.x || uv.y < bounds.y || uv.x > bounds.z || uv.y > bounds.w) {
+        return false;
+    }
+    return true;
+}
+
+void main() {
+    const ivec2 feedback_size = ivec2(vtex.feedback_target.xy);
+    const ivec2 feedback_pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(feedback_pixel, feedback_size))) {
+        return;
+    }
+
+    const float tile = max(vtex.feedback_plane_origin.w, 1.0);
+    const ivec2 screen_size = ivec2(vtex.feedback_target.zw);
+    const ivec2 centre =
+        min(ivec2((vec2(feedback_pixel) + 0.5) * tile), screen_size - ivec2(1));
+
+    vec2 uv = vec2(0.0);
+    if (!surface_uv(centre, uv)) {
+        imageStore(feedback_image, feedback_pixel, vec4(1.0));
+        return;
+    }
+
+    vec2 uv_x = uv;
+    vec2 uv_y = uv;
+    const bool ok_x = surface_uv(min(centre + ivec2(1, 0), screen_size - ivec2(1)), uv_x);
+    const bool ok_y = surface_uv(min(centre + ivec2(0, 1), screen_size - ivec2(1)), uv_y);
+    const vec2 ddx = ok_x ? uv_x - uv : vec2(0.0);
+    const vec2 ddy = ok_y ? uv_y - uv : vec2(0.0);
+
+    const int mip_count = max(1, int(vtex.table_params.y));
+    const vec2 texture_size = max(vtex.mip_info[0].xy, vec2(1.0));
+    const float len_x = length(ddx * texture_size);
+    const float len_y = length(ddy * texture_size);
+    const float len_major = max(len_x, len_y);
+    const float len_minor = min(len_x, len_y);
+    const float major_level = log2(max(len_major, 1.0e-8));
+    const float minor_level = log2(max(len_minor, 1.0e-8));
+    // Mirror the sampler's anisotropic LOD so feedback requests the same
+    // level the cross-fade actually reads. With --vtex-aniso 1 this is exactly
+    // the old max-axis reduction.
+    const float ratio_cover =
+        (vtex.aniso_params.z > 0.5 && vtex.aniso_params.x >= 1.5)
+            ? min(major_level - minor_level, max(vtex.aniso_params.y, 0.0))
+            : 0.0;
+    const float lod = max(major_level - max(ratio_cover, 0.0), 0.0);
+    const uint mip = clamp(uint(max(floor(lod), 0.0)), 0u, uint(mip_count - 1));
+
+    const vec2 pages = max(vtex.mip_info[mip].zw, vec2(1.0));
+    const vec2 page_space = fract(uv) * pages;
+    const uvec2 page = uvec2(clamp(ivec2(floor(page_space)), ivec2(0), ivec2(pages) - ivec2(1)));
+    const uint page_index = uint(vtex.mip_meta[mip].z + 0.5) + page.y * uint(pages.x) + page.x;
+
+    // Store the raw u32 little-endian. The no-surface marker above is 0xFF in
+    // every channel, which is out of range and therefore ignored by the CPU.
+    imageStore(feedback_image, feedback_pixel,
+               vec4(float(page_index & 0xFFu), float((page_index >> 8u) & 0xFFu),
+                    float((page_index >> 16u) & 0xFFu), float((page_index >> 24u) & 0xFFu)) /
+                   255.0);
+}

@@ -1,0 +1,150 @@
+#version 450
+
+// R2 clustered light assignment.
+//
+// One invocation per cluster. Each invocation tests every local light against the view-space box
+// of its cluster, reserves room in the shared index list with one atomicAdd, and writes the light
+// indices compacted, together with its (offset, count) range. The deferred/forward lighting pass
+// then loops over the range of the fragment's cluster only.
+//
+// Two passes over the lights (count, then write) keep the list exact without a per-invocation
+// array. Spot lights are culled with their range sphere: conservative, correct, and cheap; the
+// lighting pass applies the cone. A light with a range of zero or less reaches no cluster.
+//
+// Layout mirror of engine/renderer/cluster/ClusterGrid.h (std430 for buffers, std140 for the
+// uniform). The tests pin the C++ sizes; keep this file in sync with them.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// std140, 64 B, mirror of ClusterGridUniforms.
+layout(set = 0, binding = 0, std140) uniform ClusterGridBlock {
+    // tiles_x, tiles_y, slices, light_count
+    vec4 grid;
+    // render_width, render_height, slice_scale, slice_bias
+    vec4 viewport;
+    // near_plane, max_distance, index_capacity, max_lights_per_cluster
+    vec4 depth;
+    // cluster_count, reserved, reserved, reserved
+    vec4 counts;
+} cluster;
+
+// std430, 32 B, mirror of ClusterAabb. w is unused.
+struct ClusterAabb {
+    vec4 min_point;
+    vec4 max_point;
+};
+
+// std430, 64 B, mirror of ClusterLight. Positions and direction are in VIEW space.
+struct ClusterLight {
+    vec4 position_range;  // xyz position, w range
+    vec4 direction_kind;  // xyz spot axis, w kind (0 point, 1 spot)
+    vec4 color_intensity; // rgb colour, w intensity
+    vec4 spot;            // x cos(inner), y cos(outer), z shadow index, w shadow tile
+};
+
+// std430, 16 B, mirror of ClusterStats.
+struct ClusterStats {
+    uint light_index_count;
+    uint dropped_light_count;
+    uint cluster_count;
+    uint max_lights_per_cluster;
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer LightBuffer {
+    ClusterLight lights[];
+} light_buffer;
+
+layout(set = 0, binding = 2, std430) readonly buffer AabbBuffer {
+    ClusterAabb aabbs[];
+} aabb_buffer;
+
+layout(set = 0, binding = 3, std430) buffer RangeBuffer {
+    uvec2 ranges[];
+} range_buffer;
+
+layout(set = 0, binding = 4, std430) buffer IndexBuffer {
+    uint indices[];
+} index_buffer;
+
+layout(set = 0, binding = 5, std430) buffer StatsBuffer {
+    ClusterStats stats;
+} cluster_stats;
+
+// True when the range sphere of the light touches the view-space box. The CPU reference
+// (light_reaches_aabb) performs the same clamp and squared-distance comparison.
+bool light_reaches_cluster(uint light_index, vec3 box_min, vec3 box_max) {
+    const ClusterLight light = light_buffer.lights[light_index];
+    const float range = light.position_range.w;
+    if (!(range > 0.0)) {
+        return false;
+    }
+
+    const vec3 center = light.position_range.xyz;
+    const vec3 closest = clamp(center, box_min, box_max);
+    const vec3 offset = center - closest;
+    return dot(offset, offset) <= range * range;
+}
+
+void main() {
+    const uint cluster_index = gl_GlobalInvocationID.x;
+    const uint cluster_count = uint(cluster.counts.x);
+    if (cluster_index >= cluster_count) {
+        return; // the dispatch is rounded up to whole groups
+    }
+
+    // The frame statistics report the grid size even on frames with no lights, so the total is
+    // published by one invocation rather than left for the CPU to patch into the buffer.
+    if (cluster_index == 0u) {
+        cluster_stats.stats.cluster_count = cluster_count;
+    }
+
+    const uint light_count = uint(cluster.grid.w);
+    const uint capacity = uint(cluster.depth.z);
+    const uint max_per_cluster = uint(cluster.depth.w);
+
+    const vec3 box_min = aabb_buffer.aabbs[cluster_index].min_point.xyz;
+    const vec3 box_max = aabb_buffer.aabbs[cluster_index].max_point.xyz;
+
+    // ---- Pass 1: count ----------------------------------------------------
+    uint count = 0u;
+    for (uint light = 0u; light < light_count; ++light) {
+        if (light_reaches_cluster(light, box_min, box_max)) {
+            ++count;
+        }
+    }
+
+    const uint requested = min(count, max_per_cluster);
+
+    // ---- Reserve ----------------------------------------------------------
+    // One atomic per cluster. The counter keeps the requested total so the frame statistics show
+    // the real demand. Both the per-cluster cap and exhaustion of the shared list count as
+    // dropped (the documented contract), so the total is measured against count, not requested.
+    uint offset = 0u;
+    uint stored = 0u;
+    if (requested > 0u) {
+        offset = atomicAdd(cluster_stats.stats.light_index_count, requested);
+        if (offset < capacity) {
+            stored = min(requested, capacity - offset);
+        }
+        if (stored < count) {
+            atomicAdd(cluster_stats.stats.dropped_light_count, count - stored);
+        }
+    }
+
+    // ---- Pass 2: write ----------------------------------------------------
+    // Same test, same order, so a cluster's indices are increasing: the order the CPU brute-force
+    // oracle produces. written is what the range records, so a short pass never exposes entries
+    // that were not written.
+    uint written = 0u;
+    for (uint light = 0u; light < light_count && written < stored; ++light) {
+        if (light_reaches_cluster(light, box_min, box_max)) {
+            index_buffer.indices[offset + written] = light;
+            ++written;
+        }
+    }
+
+    if (written > 0u) {
+        atomicMax(cluster_stats.stats.max_lights_per_cluster, written);
+    }
+    range_buffer.ranges[cluster_index] = uvec2(offset, written);
+}

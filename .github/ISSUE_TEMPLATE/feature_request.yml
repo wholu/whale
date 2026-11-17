@@ -1,0 +1,35 @@
+name: Feature request
+description: Propose a capability or improvement for Whale.
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: Describe the problem or use case first. For large architectural changes, open a discussion before implementation.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Who needs this, and what are they unable to do today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Describe the behavior or workflow you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Mention workarounds, alternative designs, or why existing APIs are insufficient.
+    validations:
+      required: false
+  - type: textarea
+    id: impact
+    attributes:
+      label: Scope and tradeoffs
+      description: Note affected modules, compatibility, performance, rendering quality, or asset-format implications where relevant.
+    validations:
+      required: false

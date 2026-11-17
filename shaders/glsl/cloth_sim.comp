@@ -1,0 +1,354 @@
+#version 460
+
+// GPU XPBD cloth kernel.
+//
+// Per-vertex passes (integrate, collide, tether, animation drive, velocity) run
+// one invocation per particle. The constraint pass runs one invocation per
+// constraint in a pre-computed colour batch: no two constraints in a batch share
+// a particle, so both endpoints can be written in place without atomics. Colour
+// batches run in sequence and reproduce the Gauss-Seidel character of the CPU
+// reference. Positions are still ping-ponged across substeps by the integrate
+// pass, and the shader layout mirrors engine/renderer/src/GpuCloth.cpp.
+
+layout(local_size_x = 64) in;
+
+const uint MODE_NORMALS = 0u;
+const uint MODE_INTEGRATE = 1u;
+const uint MODE_RESET_LAMBDA = 2u;
+const uint MODE_SOLVE = 3u;
+const uint MODE_COLLIDE = 4u;
+const uint MODE_TETHER = 5u;
+const uint MODE_ANIM_DRIVE = 6u;
+const uint MODE_CLAMP = 7u;
+const uint MODE_VELOCITY = 8u;
+
+const uint COLLIDER_SPHERE = 0u;
+const uint COLLIDER_CAPSULE = 1u;
+const uint COLLIDER_PLANE = 2u;
+const float MIN_LENGTH = 1.0e-6;
+const uint INVALID_VERTEX = 0xFFFFFFFFu;
+
+// std430, 80 B.
+struct VertexState {
+    vec4 previous;
+    vec4 velocity;
+    vec4 goal;
+    vec4 normal;
+    uvec4 meta; // x pin, y anim weight bits, z tether anchor, w tether length bits
+};
+
+// std430, 32 B.
+struct Constraint {
+    uint a;
+    uint b;
+    float rest_length;
+    float compliance;
+    float lambda;
+    float last_delta;
+    uint kind;
+    uint pad;
+};
+
+// std430, 64 B.
+struct Collider {
+    vec4 a_radius;    // xyz centre, w radius
+    vec4 b_offset;    // xyz segment end, w plane offset
+    vec4 normal_kind; // xyz plane normal, w kind
+    vec4 misc;        // x thickness, y friction, z enabled, w pad
+};
+
+layout(push_constant) uniform ClothPush {
+    uint mode;
+    uint count;           // invocations in this dispatch
+    uint collider_count;
+    uint constraint_offset; // for solve/clamp: first slot in `order`
+    vec4 gravity_dt;        // xyz gravity, w dt
+    vec4 wind_drag;         // xyz wind, w wind drag
+    vec4 tunables;          // x air drag, y damping, z max acceleration, w max speed
+    vec4 collision;         // x thickness, y friction, z max stretch, w anim drive stiffness
+} pc;
+
+layout(set = 0, binding = 0, std430) buffer PositionBuffer { vec4 positions[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer PositionOutBuffer { vec4 positions_out[]; };
+layout(set = 0, binding = 2, std430) buffer StateBuffer { VertexState states[]; };
+layout(set = 0, binding = 3, std430) buffer ConstraintBuffer { Constraint constraints[]; };
+layout(set = 0, binding = 4, std430) readonly buffer OrderBuffer { uint order[]; };
+layout(set = 0, binding = 5, std430) readonly buffer ColorRangeBuffer { uvec2 color_ranges[]; };
+layout(set = 0, binding = 6, std430) readonly buffer ColliderBuffer { Collider colliders[]; };
+layout(set = 0, binding = 7, std430) buffer ContactBuffer { vec4 contacts[]; };
+layout(set = 0, binding = 8, std430) readonly buffer GoalBuffer { vec4 goals[]; };
+layout(set = 0, binding = 9, std430) readonly buffer TriangleRangeBuffer { uvec2 triangle_ranges[]; };
+layout(set = 0, binding = 10, std430) readonly buffer TriangleEntryBuffer { uint triangle_entries[]; };
+
+float inverse_weight(uint vertex) {
+    return states[vertex].meta.x != 0u ? 0.0 : 1.0;
+}
+
+void solve_constraint(uint index) {
+    Constraint c = constraints[index];
+    const float w0 = inverse_weight(c.a);
+    const float w1 = inverse_weight(c.b);
+    const float total = w0 + w1;
+    if (total <= 0.0) {
+        return;
+    }
+    const vec3 delta = positions[c.b].xyz - positions[c.a].xyz;
+    const float current_length = length(delta);
+    if (current_length < MIN_LENGTH) {
+        return;
+    }
+    const float inv_dt = 1.0 / pc.gravity_dt.w;
+    const float alpha = c.compliance * inv_dt * inv_dt;
+    const float denominator = total + alpha;
+    if (denominator <= 0.0) {
+        return;
+    }
+    const float equation = current_length - c.rest_length;
+    const float delta_lambda = (-equation - alpha * c.lambda) / denominator;
+    c.lambda += delta_lambda;
+    constraints[index] = c;
+
+    const vec3 direction = delta / current_length;
+    positions[c.a] = vec4(positions[c.a].xyz - direction * (w0 * delta_lambda), 0.0);
+    positions[c.b] = vec4(positions[c.b].xyz + direction * (w1 * delta_lambda), 0.0);
+}
+
+void clamp_constraint(uint index) {
+    Constraint c = constraints[index];
+    const float w0 = inverse_weight(c.a);
+    const float w1 = inverse_weight(c.b);
+    const float total = w0 + w1;
+    if (total <= 0.0 || c.rest_length <= MIN_LENGTH) {
+        return;
+    }
+    const vec3 delta = positions[c.b].xyz - positions[c.a].xyz;
+    const float current_length = length(delta);
+    if (current_length <= MIN_LENGTH) {
+        return;
+    }
+    const float maximum = c.rest_length * pc.collision.z;
+    if (current_length <= maximum) {
+        return;
+    }
+    const vec3 direction = delta / current_length;
+    const float overlap = current_length - maximum;
+    positions[c.a] =
+        vec4(positions[c.a].xyz + direction * (overlap * w0 / total), 0.0);
+    positions[c.b] =
+        vec4(positions[c.b].xyz - direction * (overlap * w1 / total), 0.0);
+}
+
+void main() {
+    const uint id = gl_GlobalInvocationID.x;
+
+    if (pc.mode == MODE_RESET_LAMBDA) {
+        if (id >= pc.count) {
+            return;
+        }
+        Constraint c = constraints[id];
+        c.lambda = 0.0;
+        c.last_delta = 0.0;
+        constraints[id] = c;
+        return;
+    }
+
+    if (pc.mode == MODE_SOLVE || pc.mode == MODE_CLAMP) {
+        if (id >= pc.count) {
+            return;
+        }
+        const uint index = order[pc.constraint_offset + id];
+        if (pc.mode == MODE_SOLVE) {
+            solve_constraint(index);
+        } else {
+            clamp_constraint(index);
+        }
+        return;
+    }
+
+    if (id >= pc.count) {
+        return;
+    }
+
+    VertexState state = states[id];
+    const float wv = state.meta.x != 0u ? 0.0 : 1.0;
+
+    if (pc.mode == MODE_NORMALS) {
+        vec3 normal = vec3(0.0);
+        const uvec2 range = triangle_ranges[id];
+        for (uint slot = range.x; slot + 2u < range.y; slot += 3u) {
+            const vec3 a = positions[triangle_entries[slot]].xyz;
+            const vec3 b = positions[triangle_entries[slot + 1u]].xyz;
+            const vec3 c = positions[triangle_entries[slot + 2u]].xyz;
+            normal += cross(b - a, c - a);
+        }
+        const float squared = dot(normal, normal);
+        if (squared > 1.0e-16) {
+            normal /= sqrt(squared);
+        } else {
+            normal = state.normal.xyz;
+        }
+        state.normal = vec4(normal, 0.0);
+        states[id] = state;
+        return;
+    }
+
+    if (pc.mode == MODE_INTEGRATE) {
+        const float dt = pc.gravity_dt.w;
+        vec3 position = positions[id].xyz;
+        if (state.meta.x != 0u) {
+            position = goals[id].xyz;
+            state.previous = vec4(position, 0.0);
+            state.velocity = vec4(0.0);
+            states[id] = state;
+            positions_out[id] = vec4(position, 0.0);
+            return;
+        }
+
+        state.previous = vec4(position, 0.0);
+        vec3 acceleration = pc.gravity_dt.xyz;
+        const vec3 wind = pc.wind_drag.xyz;
+        const vec3 relative = wind - state.velocity.xyz;
+        float projected = 1.0;
+        const float wind_squared = dot(wind, wind);
+        if (wind_squared > 0.0) {
+            projected = abs(dot(state.normal.xyz, wind / sqrt(wind_squared)));
+        }
+        acceleration += relative * (pc.wind_drag.w * projected + pc.tunables.x);
+
+        const float acceleration_length = length(acceleration);
+        if (acceleration_length > pc.tunables.z) {
+            acceleration *= pc.tunables.z / acceleration_length;
+        }
+
+        vec3 velocity = state.velocity.xyz + acceleration * dt;
+        velocity *= 1.0 / (1.0 + pc.tunables.y * dt);
+        const float speed = length(velocity);
+        if (speed > pc.tunables.w) {
+            velocity *= pc.tunables.w / speed;
+        }
+        position += velocity * dt;
+        state.velocity = vec4(velocity, 0.0);
+        states[id] = state;
+        positions_out[id] = vec4(position, 0.0);
+        return;
+    }
+
+    if (pc.mode == MODE_COLLIDE) {
+        vec3 position = positions[id].xyz;
+        if (state.meta.x != 0u) {
+            positions[id] = vec4(position, 0.0);
+            contacts[id] = vec4(0.0);
+            return;
+        }
+        vec4 contact = vec4(0.0);
+        for (uint index = 0u; index < pc.collider_count; ++index) {
+            const Collider collider = colliders[index];
+            if (collider.misc.z == 0.0) {
+                continue;
+            }
+            const uint kind = uint(collider.normal_kind.w + 0.5);
+            vec3 push = vec3(0.0);
+            vec3 normal = vec3(0.0);
+            if (kind == COLLIDER_SPHERE) {
+                const vec3 delta = position - collider.a_radius.xyz;
+                const float current_distance = length(delta);
+                const float minimum = collider.a_radius.w + pc.collision.x;
+                if (current_distance >= minimum) {
+                    continue;
+                }
+                normal = current_distance > MIN_LENGTH ? delta / current_distance
+                                                       : vec3(0.0, 1.0, 0.0);
+                push = normal * (minimum - current_distance);
+            } else if (kind == COLLIDER_CAPSULE) {
+                const vec3 axis = collider.b_offset.xyz - collider.a_radius.xyz;
+                const float axis_squared = dot(axis, axis);
+                float t = 0.0;
+                if (axis_squared > MIN_LENGTH) {
+                    t = clamp(dot(position - collider.a_radius.xyz, axis) / axis_squared, 0.0, 1.0);
+                }
+                const vec3 closest = collider.a_radius.xyz + axis * t;
+                const vec3 delta = position - closest;
+                const float current_distance = length(delta);
+                const float minimum = collider.a_radius.w + pc.collision.x;
+                if (current_distance >= minimum) {
+                    continue;
+                }
+                normal = current_distance > MIN_LENGTH ? delta / current_distance
+                                                       : vec3(0.0, 1.0, 0.0);
+                push = normal * (minimum - current_distance);
+            } else if (kind == COLLIDER_PLANE) {
+                const float normal_length = length(collider.normal_kind.xyz);
+                if (normal_length < MIN_LENGTH) {
+                    continue;
+                }
+                const vec3 unit_normal = collider.normal_kind.xyz / normal_length;
+                const float signed_distance = dot(unit_normal, position) - collider.b_offset.w;
+                const float minimum = pc.collision.x;
+                if (signed_distance >= minimum) {
+                    continue;
+                }
+                normal = unit_normal;
+                push = unit_normal * (minimum - signed_distance);
+            }
+            position += push;
+            contact = vec4(normal, 1.0);
+        }
+        contacts[id] = contact;
+        positions[id] = vec4(position, 0.0);
+        return;
+    }
+
+    if (pc.mode == MODE_TETHER) {
+        vec3 position = positions[id].xyz;
+        const uint anchor = state.meta.z;
+        if (state.meta.x == 0u && anchor != INVALID_VERTEX) {
+            const float maximum = uintBitsToFloat(state.meta.w);
+            const vec3 anchor_position = positions[anchor].xyz;
+            const vec3 delta = position - anchor_position;
+            const float squared = dot(delta, delta);
+            if (squared > maximum * maximum) {
+                position = anchor_position + delta * (maximum / sqrt(squared));
+            }
+        }
+        positions[id] = vec4(position, 0.0);
+        return;
+    }
+
+    if (pc.mode == MODE_ANIM_DRIVE) {
+        vec3 position = positions[id].xyz;
+        const float weight = uintBitsToFloat(state.meta.y);
+        if (state.meta.x == 0u && weight > 0.0) {
+            const float blend = clamp(weight * pc.collision.w * pc.gravity_dt.w, 0.0, 1.0);
+            position += (goals[id].xyz - position) * blend;
+        }
+        positions[id] = vec4(position, 0.0);
+        return;
+    }
+
+    if (pc.mode == MODE_VELOCITY) {
+        if (state.meta.x != 0u) {
+            state.velocity = vec4(0.0);
+            states[id] = state;
+            return;
+        }
+        const float dt = pc.gravity_dt.w;
+        vec3 velocity = (positions[id].xyz - state.previous.xyz) / dt;
+        const float speed = length(velocity);
+        if (speed > pc.tunables.w) {
+            velocity *= pc.tunables.w / speed;
+        }
+        const vec4 contact = contacts[id];
+        if (contact.w != 0.0) {
+            const vec3 normal = normalize(contact.xyz);
+            const float normal_speed = dot(velocity, normal);
+            if (normal_speed < 0.0) {
+                velocity -= normal * normal_speed;
+            }
+            const vec3 tangential = velocity - normal * dot(velocity, normal);
+            velocity -= tangential * pc.collision.y;
+        }
+        state.velocity = vec4(velocity, 0.0);
+        states[id] = state;
+        return;
+    }
+}

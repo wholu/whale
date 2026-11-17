@@ -1,0 +1,16 @@
+[package]
+name = "whale-ecs-loop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Minimal Bevy-inspired ECS + fixed-timestep loop prototype (Send/Sync, 100k entities, safe parallel iteration)"
+license-file = "../../LICENSE"
+publish = false
+
+# Standalone build while this package is NOT a root workspace member.
+# Remove this `[workspace]` table when the parent session merges the path
+# into the root Cargo.toml `members` list (a nested workspace cannot be a member).
+[workspace]
+
+[dependencies]
+# std only: no external crates, so tests stay fast on weak machines.

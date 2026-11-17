@@ -1,0 +1,188 @@
+WHALE SOURCE-AVAILABLE LICENSE v1.0 ("WSAL-1.0")
+
+Copyright (c) 2026 Whale contributors. All rights reserved.
+
+Whale is SOURCE-AVAILABLE software, not open-source software. Source code is
+published for study, evaluation, and licensed development. It is not licensed
+under Apache-2.0, MIT, the GPL, or any OSI-approved license. If you do not agree
+to every term below, you may not copy, build, modify, distribute, or use Whale.
+
+This license is intentionally strict on USE restrictions, but it never
+charges a fee on revenue. There is no revenue
+threshold, no royalty, no revenue share, no runtime fee, and no seat fee at
+any scale. It adds an express engine non-compete, a service ban, a
+machine-learning training ban, attribution/rename duties, audit rights, and
+no patent grant. It is a drafting proposal, not legal advice.
+
+1. DEFINITIONS
+
+   "Whale Source" means the source code, shaders, build scripts, tools,
+   documentation, and other materials in this repository that are marked with
+   this license or that live under the Whale project tree, excluding Third-Party
+   Material.
+
+   "Licensee" means the individual or legal entity exercising rights under this
+   license, including its employees, contractors, and Affiliates. "Affiliate"
+   means an entity that controls, is controlled by, or is under common control
+   with the Licensee.
+
+   "Covered Product" means any application, game, tool, service, or other work
+   that incorporates, links against, embeds, is built with, or is derived from
+   Whale Source.
+
+   "Altered Version" means Whale Source that has been modified, forked, or
+   combined with other code so that it is no longer byte-identical to the
+   official release.
+
+   "Competing Engine" means any general-purpose or genre-focused game engine,
+   real-time rendering engine, editor, content pipeline, or engine-as-a-service
+   that is offered to third parties and that competes with Whale or with an
+   official Whale product or service.
+
+2. GRANT
+
+   Subject to full compliance with this license, the copyright holders grant
+   Licensee a non-exclusive, non-transferable, non-sublicensable, revocable,
+   worldwide, royalty-free license to:
+
+     (a) download, copy, and store Whale Source;
+     (b) compile, run, and modify Whale Source for internal development;
+     (c) create Covered Products and distribute their binary artifacts to end
+         users, subject to Sections 3 and 4; and
+     (d) distribute an Altered Version in source or binary form only under the
+         conditions of Section 5.
+
+   No other rights are granted. All rights not expressly granted are reserved.
+   There is NO patent grant, NO trademark grant, NO implied license, and NO
+   right to use Whale Source for any purpose not stated above.
+
+3. NO REVENUE FEE, AT ANY SCALE
+
+   The grant in Section 2 is free of charge regardless of Licensee's revenue,
+   player count, user count, or company size. There is NO royalty, NO revenue
+   share, NO runtime fee, NO per-seat fee, and NO revenue threshold. Selling a
+   Covered Product for any amount never creates a payment obligation under this
+   license.
+
+   Optional paid support, hosted build/cook services, training, and marketplace
+   services may be offered under separate agreements. Those are optional
+   services; they are NOT a condition of using Whale Source and no payment is
+   required to ship a Covered Product.
+
+4. NON-COMPETE AND SERVICE BAN (EXPRESS)
+
+   Licensee must NOT use Whale Source, any Altered Version, or any knowledge
+   derived from reading Whale Source to:
+
+     (a) design, develop, publish, sell, license, or support a Competing Engine;
+     (b) contribute Whale Source or derivative code to a Competing Engine;
+     (c) offer Whale or any Altered Version as a hosted service, remotely
+         rendered engine, build/cook service, multiplayer backend, or any
+         software-as-a-service to third parties;
+     (d) expose Whale APIs or editor functionality through a service boundary
+         for third-party use without a written commercial license; or
+     (e) sublicense, rent, lease, or distribute Whale Source as a standalone
+         SDK, template, starter kit, or asset-store product whose primary value
+         is the Whale Source itself.
+
+   Ownership of a Competing Engine does not by itself breach this license;
+   using Whale Source in or for that engine does.
+
+5. ALTERED VERSIONS, NOTICE, AND NAME
+
+   If Licensee distributes an Altered Version:
+
+     (a) it must be renamed. The words "Whale", the whale logo, and any
+         confusingly similar naming may not be used as the product name,
+         package name, executable name, domain, or service mark;
+     (b) it must prominently state in its README, installer, and About screen
+         that it is an independent, modified distribution of Whale and is not
+         endorsed or supported by the copyright holders;
+     (c) it must retain this LICENSE, all copyright notices, and
+         THIRD_PARTY_NOTICES.txt unchanged in the distribution;
+     (d) it must document every material change from the official release;
+     (e) it must remain licensed under WSAL-1.0 and may not be re-licensed under
+         Apache-2.0, MIT, GPL, a commercial license, or any other terms; and
+     (f) it may not claim compatibility with official Whale services unless
+         granted written permission.
+
+   "Built with Whale" is permitted as a factual statement about a Covered
+   Product. Implied endorsement is not.
+
+6. THIRD-PARTY MATERIAL
+
+   Third-party components bundled with or referenced by Whale remain under
+   their own licenses; see THIRD_PARTY_NOTICES.txt. Those licenses apply only
+   to those components and do not enlarge Licensee's rights in Whale Source.
+   Combining Whale Source with third-party code does not cause Whale Source to
+   become open source or dual-licensed.
+
+7. MACHINE LEARNING AND DATA USE PROHIBITION
+
+   Licensee must not use Whale Source, Whale shaders, Whale documentation, or
+   any Altered Version as training data, fine-tuning data, retrieval data, or
+   evaluation data for any machine-learning model, including code-generation
+   models, without a separate written license. Generating derivative source
+   code from a model trained in breach of this Section is also prohibited.
+
+8. NO REVERSE ENGINEERING OF OFFICIAL ARTIFACTS
+
+   Licensee must not decompile, disassemble, or reverse-engineer official
+   binary releases, online services, license servers, or communication
+   protocols of the copyright holders, except to the limited extent a statute
+   expressly permits it despite this prohibition.
+
+9. SUPPORT, UPDATES, AND WARRANTY
+
+   Whale Source is provided "AS IS", WITHOUT WARRANTY OF ANY KIND, express or
+   implied, including merchantability, fitness for a particular purpose, and
+   non-infringement. No support, maintenance, updates, security fixes, or
+   service levels are promised by this license. Any such commitment requires a
+   separate written agreement.
+
+10. COMPLIANCE AND AUDIT
+
+   Licensee must keep records sufficient to demonstrate compliance with
+   Sections 4, 5, and 7 for three (3) years after the end of each relevant
+   fiscal period. Upon reasonable written notice, the copyright holders or
+   their representative may audit those records once per calendar year during
+   normal business hours, solely to verify compliance with those use
+   restrictions. Licensee must cooperate and promptly cure any breach at its
+   own cost. An audit can never create a revenue-based fee; Section 3 remains
+   unconditional.
+
+11. TERM AND TERMINATION
+
+   This license is effective until terminated. It terminates automatically,
+   without notice, if Licensee breaches any term or challenges the validity or
+   ownership of Whale Source. On
+   termination Licensee must immediately stop all use, distribution, and
+   operation of Whale Source and Covered Products, and delete all copies of
+   Whale Source and Altered Versions within thirty (30) days. Sections 1, 6, 8,
+   9, 10, 11, and 12 survive termination.
+
+12. GENERAL
+
+   This license is the entire agreement between the parties about Whale Source
+   and supersedes prior discussions. It is governed by the laws of the State of
+   Delaware, USA, excluding conflict-of-laws rules and the UN Convention on
+   Contracts for the International Sale of Goods. If a provision is held
+   unenforceable, it will be limited to the minimum extent necessary and the
+   rest remains in effect. Assignment by Licensee is prohibited; assignment by
+   the copyright holders is permitted. Waiver must be in writing and signed by
+   the copyright holders.
+
+13. CONTRIBUTIONS
+
+   Contributions submitted to the official Whale project are licensed under
+   WSAL-1.0. The contributor represents that they have the right to submit them
+   and that the contribution does not violate another party's rights. No
+   contributor agreement is required, but the copyright holders may require a
+   sign-off for provenance.
+
+14. CONTACT
+
+   Commercial licensing, audits, and permissions:
+   https://github.com/wuruantaiwei/whale
+
+END OF WHALE SOURCE-AVAILABLE LICENSE v1.0

@@ -1,0 +1,218 @@
+{
+  "generator": "scripts/generate_demo_assets.py",
+  "seed": 1407,
+  "license": "CC0-1.0",
+  "units": "meters",
+  "coordinate_system": {
+    "handedness": "right",
+    "up": "+Y",
+    "forward": "+Z"
+  },
+  "files": [
+    {
+      "path": "accent_blue.png",
+      "bytes": 60739,
+      "sha256": "b594943f813c2db33fe6e11c0cfd01c9ee462c010054fe6ade0e9fcf06a37a3b"
+    },
+    {
+      "path": "brick_wall.png",
+      "bytes": 137526,
+      "sha256": "61ee20836dde89885f069154863925602daa0faa5b44edc3b8157f002543b0cd"
+    },
+    {
+      "path": "column.bin",
+      "bytes": 58368,
+      "sha256": "a302e6ad989817ca32ce87bf1b5559fac9e6f75edd7663c65913fa26418177a0"
+    },
+    {
+      "path": "column.gltf",
+      "bytes": 4723,
+      "sha256": "5541aecfeddab71848bb70368abf3bdf5a629c78f42345dac022e2e71ca4f994"
+    },
+    {
+      "path": "courtyard.bin",
+      "bytes": 141264,
+      "sha256": "130fa170fe4f3cd6723a8ebd727a381384254f2c568e155e229b3574ce6af904"
+    },
+    {
+      "path": "courtyard.gltf",
+      "bytes": 6684,
+      "sha256": "220b813ad07eca673c48cd1954ca2253fb4bbbe74a9a2e6ee3bf99042678ada1"
+    },
+    {
+      "path": "crate.bin",
+      "bytes": 25920,
+      "sha256": "526237fb97d6063037541f313a64b3aa91133ed8e6770fe30cf2a38aa50b65bc"
+    },
+    {
+      "path": "crate.gltf",
+      "bytes": 4743,
+      "sha256": "f7ca5d2ae79d5c64ac234e0bfffd5ae7f02765577f86555b399a861f0f7792e8"
+    },
+    {
+      "path": "dark_metal.png",
+      "bytes": 62905,
+      "sha256": "39759458b60def00d03a51e376ea8fc844ce4de6f284def1b317f7fc42a0dae6"
+    },
+    {
+      "path": "scene.json",
+      "bytes": 21683,
+      "sha256": "962d3007385efafd5644e5d48c93c4aabc8da33ef8ba47dab943634bac6eb142"
+    },
+    {
+      "path": "sphere_metal.bin",
+      "bytes": 152112,
+      "sha256": "1767199ef055bd6e7d2fe7df8b05d9654871f1cffc7aeced47f567b009b90b01"
+    },
+    {
+      "path": "sphere_metal.gltf",
+      "bytes": 2720,
+      "sha256": "fd1ea9e0443a1b40d529a73f69d59ec90dca1b476d4d7b1a29cd19c7d71add7d"
+    },
+    {
+      "path": "sphere_stone.bin",
+      "bytes": 152112,
+      "sha256": "1767199ef055bd6e7d2fe7df8b05d9654871f1cffc7aeced47f567b009b90b01"
+    },
+    {
+      "path": "sphere_stone.gltf",
+      "bytes": 2721,
+      "sha256": "804f37cfdf4243e0e2a673b67169d8076716a8f93317d70dea41105071cb7dd0"
+    },
+    {
+      "path": "statue.bin",
+      "bytes": 141072,
+      "sha256": "1a13ff81a03e1419657276cccca445616a53e1b1e5c99113c61343adf85d6bcf"
+    },
+    {
+      "path": "statue.gltf",
+      "bytes": 6738,
+      "sha256": "38bdea43b31eb056f8862d379fe05cef5977ccedc2264cb6166b1d86b8847882"
+    },
+    {
+      "path": "stone_floor.png",
+      "bytes": 141699,
+      "sha256": "6650a87505b2e8b52f118c15ae7f6dbdcd66140cf62655df9555060f6db2436b"
+    }
+  ],
+  "meshes": {
+    "courtyard": {
+      "file": "courtyard.gltf",
+      "buffer": "courtyard.bin",
+      "vertices": 2616,
+      "triangles": 1308,
+      "primitives": [
+        {
+          "index": 0,
+          "material": "stone_floor",
+          "triangles": 748
+        },
+        {
+          "index": 1,
+          "material": "brick_wall",
+          "triangles": 400
+        },
+        {
+          "index": 2,
+          "material": "accent_blue",
+          "triangles": 160
+        }
+      ]
+    },
+    "column": {
+      "file": "column.gltf",
+      "buffer": "column.bin",
+      "vertices": 922,
+      "triangles": 1176,
+      "primitives": [
+        {
+          "index": 0,
+          "material": "stone_floor",
+          "triangles": 1080
+        },
+        {
+          "index": 1,
+          "material": "accent_blue",
+          "triangles": 96
+        }
+      ]
+    },
+    "crate": {
+      "file": "crate.gltf",
+      "buffer": "crate.bin",
+      "vertices": 480,
+      "triangles": 240,
+      "primitives": [
+        {
+          "index": 0,
+          "material": "accent_blue",
+          "triangles": 12
+        },
+        {
+          "index": 1,
+          "material": "dark_metal",
+          "triangles": 228
+        }
+      ]
+    },
+    "sphere_metal": {
+      "file": "sphere_metal.gltf",
+      "buffer": "sphere_metal.bin",
+      "vertices": 2145,
+      "triangles": 4096,
+      "primitives": [
+        {
+          "index": 0,
+          "material": "dark_metal",
+          "triangles": 4096
+        }
+      ]
+    },
+    "sphere_stone": {
+      "file": "sphere_stone.gltf",
+      "buffer": "sphere_stone.bin",
+      "vertices": 2145,
+      "triangles": 4096,
+      "primitives": [
+        {
+          "index": 0,
+          "material": "stone_floor",
+          "triangles": 4096
+        }
+      ]
+    },
+    "statue": {
+      "file": "statue.gltf",
+      "buffer": "statue.bin",
+      "vertices": 2170,
+      "triangles": 3076,
+      "primitives": [
+        {
+          "index": 0,
+          "material": "stone_floor",
+          "triangles": 228
+        },
+        {
+          "index": 1,
+          "material": "dark_metal",
+          "triangles": 2656
+        },
+        {
+          "index": 2,
+          "material": "accent_blue",
+          "triangles": 192
+        }
+      ]
+    }
+  },
+  "scene": {
+    "file": "scene.json",
+    "entities": 24,
+    "instanced_triangles": 37936
+  },
+  "totals": {
+    "bytes": 1123729,
+    "unique_mesh_triangles": 13992,
+    "scene_triangles": 37936
+  }
+}

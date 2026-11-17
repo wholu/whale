@@ -1,0 +1,17 @@
+# WebAssembly scaffold (item 7).
+#
+# The wasm32 target is not installed on this machine, so the crate is written
+# to be wasm-compatible by construction (#![no_std], core only, no allocator,
+# no OS calls) and the target configuration lives here + in README.md.
+#
+#   rustup target add wasm32-unknown-unknown
+#   cargo wasm-check   # cargo check  --target wasm32-unknown-unknown -p whale-dsp-core
+#   cargo wasm-build   # cargo build  --target wasm32-unknown-unknown --release -p whale-dsp-core
+[alias]
+wasm-check = "check --target wasm32-unknown-unknown -p whale-dsp-core"
+wasm-build = "build --target wasm32-unknown-unknown --release -p whale-dsp-core"
+
+[target.wasm32-unknown-unknown]
+# No linker flags needed: dsp-core is an rlib with plain `extern "C"` exports,
+# so the resulting .wasm exports wa_* directly with no wasm-bindgen shim.
+rustflags = []

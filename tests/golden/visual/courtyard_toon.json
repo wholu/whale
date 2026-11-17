@@ -1,0 +1,16 @@
+{
+  "frame": "courtyard_toon",
+  "commit": "1509ff95d1a21c2c7147e9d342758b19e0e94de4",
+  "gpu": "Intel(R) UHD Graphics",
+  "driver": "32.0.101.5763 (Vulkan driver 101.5763)",
+  "driver_date": "2024-07-08",
+  "vulkan_api_version": "1.3.286",
+  "platform": "windows-x64, clang, Debug",
+  "resolution": "1280x720",
+  "frame_count": 60,
+  "auto_exposure": false,
+  "exposure": "manual 1.0104 (EV100 -0.015), auto-exposure off",
+  "command": "whale_pbr --deterministic --no-auto-exposure --toon --frames 60 --dump-frame tests/golden/visual/courtyard_toon.png",
+  "captured_utc": "2026-11-02T17:46:02Z",
+  "sha256": "190d5dc6d955dcb3ee90b8dc5f9706697e6b71cba55024fd1b6ee87ae50e0ad9"
+}

@@ -1,0 +1,63 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Volumetric cloud shadow spatial filter, one invocation per destination texel.
+//
+// * the destination texel gathers a 2x2 quad from the source starting at twice its own
+// coordinate, so each iteration halves the map,
+// * the front depth becomes mean - mean(|depth - mean|), a deliberate shrink that pulls the
+// visible shadow boundary toward the shallower texels instead of a plain average,
+// * mean extinction and maximum optical depth are plain averages.
+//
+// The SkyAO permutation of the same the reference shader is a different feature (ground-level sky occlusion
+// integrated over a hemisphere) and is intentionally not ported.
+//
+// Each dispatch reads one source texture and writes one destination texture; the host runs one
+// dispatch per iteration so the ping-pong targets can swap until the last one remains bound to the
+// receiver.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// std140 layout shared with renderer::CloudShadowFilterPass (kSpatialUniformSize == sizeof(Vec4)).
+layout(set = 0, binding = 0, std140) uniform FilterUniforms {
+    vec4 sizes;  // x source resolution, y destination resolution, z unused, w unused
+} filter_params;
+
+layout(set = 0, binding = 1) uniform sampler2D source_map;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D destination_map;
+
+void main() {
+    const ivec2 destination = ivec2(gl_GlobalInvocationID.xy);
+    const int destination_resolution = int(filter_params.sizes.y + 0.5);
+    if (destination.x >= destination_resolution || destination.y >= destination_resolution) {
+        return;
+    }
+
+    const ivec2 source_resolution = ivec2(int(filter_params.sizes.x + 0.5));
+ // VolumetricCloud.usf:2069-2072. The destination texel reads the 2x2 source quad that starts
+ // at twice its own coordinate. The top and left edges clamp so a quad that runs off the map
+ // still has defined data.
+    const ivec2 source = destination * 2;
+    const ivec2 limit = source_resolution - ivec2(1, 1);
+    const ivec2 coord0 = min(source, limit);
+    const ivec2 coord1 = min(source + ivec2(1, 0), limit);
+    const ivec2 coord2 = min(source + ivec2(0, 1), limit);
+    const ivec2 coord3 = min(source + ivec2(1, 1), limit);
+
+    const vec3 data0 = texelFetch(source_map, coord0, 0).rgb;
+    const vec3 data1 = texelFetch(source_map, coord1, 0).rgb;
+    const vec3 data2 = texelFetch(source_map, coord2, 0).rgb;
+    const vec3 data3 = texelFetch(source_map, coord3, 0).rgb;
+
+ // VolumetricCloud.usf:2074-2076.
+    const float mean = (data0.x + data1.x + data2.x + data3.x) * 0.25;
+    const float deviation = (abs(data0.x - mean) + abs(data1.x - mean) + abs(data2.x - mean) +
+                             abs(data3.x - mean)) * 0.25;
+    const float front_depth_km = mean - deviation;
+
+ // VolumetricCloud.usf:2078-2082.
+    const float mean_extinction = (data0.y + data1.y + data2.y + data3.y) * 0.25;
+    const float max_optical_depth = (data0.z + data1.z + data2.z + data3.z) * 0.25;
+
+    imageStore(destination_map, destination,
+               vec4(max(0.0, front_depth_km), mean_extinction, max_optical_depth, 0.0));
+}

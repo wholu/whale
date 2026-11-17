@@ -1,0 +1,729 @@
+{
+  "version": 1,
+  "provenance": "modeled",
+  "model": "Whale modeled directional HRIR v1: Woodworth ITD + ILD + elevation early reflection, synthesized by AudioHrtfIr. Not measured, not individualised; no third-party HRTF data redistributed.",
+  "sample_rate_hz": 48000,
+  "ir_frames": 256,
+  "directions": [
+    {
+      "azimuth_deg": 0,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_0_ll.wav",
+        "lr": "hrir_0_lr.wav",
+        "rl": "hrir_0_rl.wav",
+        "rr": "hrir_0_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 15,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_1_ll.wav",
+        "lr": "hrir_1_lr.wav",
+        "rl": "hrir_1_rl.wav",
+        "rr": "hrir_1_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 30,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_2_ll.wav",
+        "lr": "hrir_2_lr.wav",
+        "rl": "hrir_2_rl.wav",
+        "rr": "hrir_2_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 45,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_3_ll.wav",
+        "lr": "hrir_3_lr.wav",
+        "rl": "hrir_3_rl.wav",
+        "rr": "hrir_3_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 60,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_4_ll.wav",
+        "lr": "hrir_4_lr.wav",
+        "rl": "hrir_4_rl.wav",
+        "rr": "hrir_4_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 75,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_5_ll.wav",
+        "lr": "hrir_5_lr.wav",
+        "rl": "hrir_5_rl.wav",
+        "rr": "hrir_5_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 90,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_6_ll.wav",
+        "lr": "hrir_6_lr.wav",
+        "rl": "hrir_6_rl.wav",
+        "rr": "hrir_6_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 105,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_7_ll.wav",
+        "lr": "hrir_7_lr.wav",
+        "rl": "hrir_7_rl.wav",
+        "rr": "hrir_7_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 120,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_8_ll.wav",
+        "lr": "hrir_8_lr.wav",
+        "rl": "hrir_8_rl.wav",
+        "rr": "hrir_8_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 135,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_9_ll.wav",
+        "lr": "hrir_9_lr.wav",
+        "rl": "hrir_9_rl.wav",
+        "rr": "hrir_9_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 150,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_10_ll.wav",
+        "lr": "hrir_10_lr.wav",
+        "rl": "hrir_10_rl.wav",
+        "rr": "hrir_10_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 165,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_11_ll.wav",
+        "lr": "hrir_11_lr.wav",
+        "rl": "hrir_11_rl.wav",
+        "rr": "hrir_11_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 180,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_12_ll.wav",
+        "lr": "hrir_12_lr.wav",
+        "rl": "hrir_12_rl.wav",
+        "rr": "hrir_12_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -165,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_13_ll.wav",
+        "lr": "hrir_13_lr.wav",
+        "rl": "hrir_13_rl.wav",
+        "rr": "hrir_13_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -150,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_14_ll.wav",
+        "lr": "hrir_14_lr.wav",
+        "rl": "hrir_14_rl.wav",
+        "rr": "hrir_14_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -135,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_15_ll.wav",
+        "lr": "hrir_15_lr.wav",
+        "rl": "hrir_15_rl.wav",
+        "rr": "hrir_15_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -120,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_16_ll.wav",
+        "lr": "hrir_16_lr.wav",
+        "rl": "hrir_16_rl.wav",
+        "rr": "hrir_16_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -105,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_17_ll.wav",
+        "lr": "hrir_17_lr.wav",
+        "rl": "hrir_17_rl.wav",
+        "rr": "hrir_17_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -90,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_18_ll.wav",
+        "lr": "hrir_18_lr.wav",
+        "rl": "hrir_18_rl.wav",
+        "rr": "hrir_18_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -75,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_19_ll.wav",
+        "lr": "hrir_19_lr.wav",
+        "rl": "hrir_19_rl.wav",
+        "rr": "hrir_19_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -60,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_20_ll.wav",
+        "lr": "hrir_20_lr.wav",
+        "rl": "hrir_20_rl.wav",
+        "rr": "hrir_20_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -45,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_21_ll.wav",
+        "lr": "hrir_21_lr.wav",
+        "rl": "hrir_21_rl.wav",
+        "rr": "hrir_21_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -30,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_22_ll.wav",
+        "lr": "hrir_22_lr.wav",
+        "rl": "hrir_22_rl.wav",
+        "rr": "hrir_22_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -15,
+      "elevation_deg": -30,
+      "files": {
+        "ll": "hrir_23_ll.wav",
+        "lr": "hrir_23_lr.wav",
+        "rl": "hrir_23_rl.wav",
+        "rr": "hrir_23_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 0,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_24_ll.wav",
+        "lr": "hrir_24_lr.wav",
+        "rl": "hrir_24_rl.wav",
+        "rr": "hrir_24_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 15,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_25_ll.wav",
+        "lr": "hrir_25_lr.wav",
+        "rl": "hrir_25_rl.wav",
+        "rr": "hrir_25_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 30,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_26_ll.wav",
+        "lr": "hrir_26_lr.wav",
+        "rl": "hrir_26_rl.wav",
+        "rr": "hrir_26_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 45,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_27_ll.wav",
+        "lr": "hrir_27_lr.wav",
+        "rl": "hrir_27_rl.wav",
+        "rr": "hrir_27_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 60,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_28_ll.wav",
+        "lr": "hrir_28_lr.wav",
+        "rl": "hrir_28_rl.wav",
+        "rr": "hrir_28_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 75,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_29_ll.wav",
+        "lr": "hrir_29_lr.wav",
+        "rl": "hrir_29_rl.wav",
+        "rr": "hrir_29_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 90,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_30_ll.wav",
+        "lr": "hrir_30_lr.wav",
+        "rl": "hrir_30_rl.wav",
+        "rr": "hrir_30_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 105,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_31_ll.wav",
+        "lr": "hrir_31_lr.wav",
+        "rl": "hrir_31_rl.wav",
+        "rr": "hrir_31_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 120,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_32_ll.wav",
+        "lr": "hrir_32_lr.wav",
+        "rl": "hrir_32_rl.wav",
+        "rr": "hrir_32_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 135,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_33_ll.wav",
+        "lr": "hrir_33_lr.wav",
+        "rl": "hrir_33_rl.wav",
+        "rr": "hrir_33_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 150,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_34_ll.wav",
+        "lr": "hrir_34_lr.wav",
+        "rl": "hrir_34_rl.wav",
+        "rr": "hrir_34_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 165,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_35_ll.wav",
+        "lr": "hrir_35_lr.wav",
+        "rl": "hrir_35_rl.wav",
+        "rr": "hrir_35_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 180,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_36_ll.wav",
+        "lr": "hrir_36_lr.wav",
+        "rl": "hrir_36_rl.wav",
+        "rr": "hrir_36_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -165,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_37_ll.wav",
+        "lr": "hrir_37_lr.wav",
+        "rl": "hrir_37_rl.wav",
+        "rr": "hrir_37_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -150,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_38_ll.wav",
+        "lr": "hrir_38_lr.wav",
+        "rl": "hrir_38_rl.wav",
+        "rr": "hrir_38_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -135,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_39_ll.wav",
+        "lr": "hrir_39_lr.wav",
+        "rl": "hrir_39_rl.wav",
+        "rr": "hrir_39_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -120,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_40_ll.wav",
+        "lr": "hrir_40_lr.wav",
+        "rl": "hrir_40_rl.wav",
+        "rr": "hrir_40_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -105,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_41_ll.wav",
+        "lr": "hrir_41_lr.wav",
+        "rl": "hrir_41_rl.wav",
+        "rr": "hrir_41_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -90,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_42_ll.wav",
+        "lr": "hrir_42_lr.wav",
+        "rl": "hrir_42_rl.wav",
+        "rr": "hrir_42_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -75,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_43_ll.wav",
+        "lr": "hrir_43_lr.wav",
+        "rl": "hrir_43_rl.wav",
+        "rr": "hrir_43_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -60,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_44_ll.wav",
+        "lr": "hrir_44_lr.wav",
+        "rl": "hrir_44_rl.wav",
+        "rr": "hrir_44_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -45,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_45_ll.wav",
+        "lr": "hrir_45_lr.wav",
+        "rl": "hrir_45_rl.wav",
+        "rr": "hrir_45_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -30,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_46_ll.wav",
+        "lr": "hrir_46_lr.wav",
+        "rl": "hrir_46_rl.wav",
+        "rr": "hrir_46_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -15,
+      "elevation_deg": 0,
+      "files": {
+        "ll": "hrir_47_ll.wav",
+        "lr": "hrir_47_lr.wav",
+        "rl": "hrir_47_rl.wav",
+        "rr": "hrir_47_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 0,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_48_ll.wav",
+        "lr": "hrir_48_lr.wav",
+        "rl": "hrir_48_rl.wav",
+        "rr": "hrir_48_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 15,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_49_ll.wav",
+        "lr": "hrir_49_lr.wav",
+        "rl": "hrir_49_rl.wav",
+        "rr": "hrir_49_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 30,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_50_ll.wav",
+        "lr": "hrir_50_lr.wav",
+        "rl": "hrir_50_rl.wav",
+        "rr": "hrir_50_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 45,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_51_ll.wav",
+        "lr": "hrir_51_lr.wav",
+        "rl": "hrir_51_rl.wav",
+        "rr": "hrir_51_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 60,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_52_ll.wav",
+        "lr": "hrir_52_lr.wav",
+        "rl": "hrir_52_rl.wav",
+        "rr": "hrir_52_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 75,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_53_ll.wav",
+        "lr": "hrir_53_lr.wav",
+        "rl": "hrir_53_rl.wav",
+        "rr": "hrir_53_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 90,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_54_ll.wav",
+        "lr": "hrir_54_lr.wav",
+        "rl": "hrir_54_rl.wav",
+        "rr": "hrir_54_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 105,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_55_ll.wav",
+        "lr": "hrir_55_lr.wav",
+        "rl": "hrir_55_rl.wav",
+        "rr": "hrir_55_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 120,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_56_ll.wav",
+        "lr": "hrir_56_lr.wav",
+        "rl": "hrir_56_rl.wav",
+        "rr": "hrir_56_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 135,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_57_ll.wav",
+        "lr": "hrir_57_lr.wav",
+        "rl": "hrir_57_rl.wav",
+        "rr": "hrir_57_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 150,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_58_ll.wav",
+        "lr": "hrir_58_lr.wav",
+        "rl": "hrir_58_rl.wav",
+        "rr": "hrir_58_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 165,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_59_ll.wav",
+        "lr": "hrir_59_lr.wav",
+        "rl": "hrir_59_rl.wav",
+        "rr": "hrir_59_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": 180,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_60_ll.wav",
+        "lr": "hrir_60_lr.wav",
+        "rl": "hrir_60_rl.wav",
+        "rr": "hrir_60_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -165,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_61_ll.wav",
+        "lr": "hrir_61_lr.wav",
+        "rl": "hrir_61_rl.wav",
+        "rr": "hrir_61_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -150,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_62_ll.wav",
+        "lr": "hrir_62_lr.wav",
+        "rl": "hrir_62_rl.wav",
+        "rr": "hrir_62_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -135,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_63_ll.wav",
+        "lr": "hrir_63_lr.wav",
+        "rl": "hrir_63_rl.wav",
+        "rr": "hrir_63_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -120,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_64_ll.wav",
+        "lr": "hrir_64_lr.wav",
+        "rl": "hrir_64_rl.wav",
+        "rr": "hrir_64_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -105,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_65_ll.wav",
+        "lr": "hrir_65_lr.wav",
+        "rl": "hrir_65_rl.wav",
+        "rr": "hrir_65_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -90,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_66_ll.wav",
+        "lr": "hrir_66_lr.wav",
+        "rl": "hrir_66_rl.wav",
+        "rr": "hrir_66_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -75,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_67_ll.wav",
+        "lr": "hrir_67_lr.wav",
+        "rl": "hrir_67_rl.wav",
+        "rr": "hrir_67_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -60,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_68_ll.wav",
+        "lr": "hrir_68_lr.wav",
+        "rl": "hrir_68_rl.wav",
+        "rr": "hrir_68_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -45,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_69_ll.wav",
+        "lr": "hrir_69_lr.wav",
+        "rl": "hrir_69_rl.wav",
+        "rr": "hrir_69_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -30,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_70_ll.wav",
+        "lr": "hrir_70_lr.wav",
+        "rl": "hrir_70_rl.wav",
+        "rr": "hrir_70_rr.wav"
+      }
+    },
+    {
+      "azimuth_deg": -15,
+      "elevation_deg": 30,
+      "files": {
+        "ll": "hrir_71_ll.wav",
+        "lr": "hrir_71_lr.wav",
+        "rl": "hrir_71_rl.wav",
+        "rr": "hrir_71_rr.wav"
+      }
+    }
+  ]
+}

@@ -1,0 +1,501 @@
+#version 450
+#if defined(STRATA_SW_ALPHA_TEXTURED) && STRATA_SW_ALPHA_TEXTURED
+#extension GL_EXT_nonuniform_qualifier : require
+#endif
+
+// Strata software raster. One workgroup per triangle; the 64 lanes walk the triangle's
+// clamped screen bounding box at a stride of 64 pixel centres.
+//
+// Two dispatches share this module:
+//   mode 0  quantise interpolated NDC z and atomicMin() it into the depth buffer
+//   mode 1  if the stored depth equals this fragment's depth, atomicMin() the triangle id
+//
+// After mode 0 completes, the stored depth is final. Mode 1 therefore selects the smallest
+// triangle id among fragments at that exact depth, which is the low half of the 64-bit
+// (depth << 32 | id) key the CPU reference compares. The extra pass is the documented trade
+// for platforms without 64-bit image atomics.
+//
+// Fill rule matches StrataSwRaster.cpp: pixel centre (x + 0.5, y + 0.5), screen space Y down,
+// positive area is front, and a sample exactly on an edge belongs to the triangle only when
+// that edge is a top or left edge. A triangle that covers no pixel centre falls back to its
+// centroid pixel, evaluated by lane 0 after a workgroup vote.
+//
+// Alpha-mask coverage is owned here, before either atomic write. When the material sets the
+// alpha-mask bit and its alpha slot names a bound texture, the fragment samples that texture's
+// alpha at the same perspective-correct, UV-transformed coordinate the GBuffer resolve uses.
+// A sample below the cutoff discards the fragment in both dispatches, so a cut-out triangle owns
+// no pixel at all. The fast path (flag clear, slot missing/out of range, or the untextured
+// permutation) performs no texture fetch and keeps the opaque fill/depth/tie arithmetic.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct TriangleRecord {
+    vec4 p0;
+    vec4 p1;
+    vec4 p2;
+    vec4 n0; // xyz world normal
+    vec4 n1;
+    vec4 n2;
+    vec4 t0; // xyz tangent, w handedness
+    vec4 t1;
+    vec4 t2;
+    vec4 uv0; // xy texture coordinate
+    vec4 uv1;
+    vec4 uv2;
+    // Previous-frame clip-space positions. The raster does not read them; they keep the record
+    // stride in sync with the GBuffer resolve (256 bytes).
+    vec4 prev_p0;
+    vec4 prev_p1;
+    vec4 prev_p2;
+    uvec4 meta; // x cluster id, y RGB8 colour, z flags (bit 0 double sided), w material id
+};
+
+// 96-byte material record, shared with strata_sw_gbuffer.frag. x albedo, y normal, z orm,
+// w alpha; meta.x carries the MaterialFlag bits including the alpha-mask bit.
+struct MaterialRecord {
+    vec4 base_color;
+    vec4 params;       // x metallic, y roughness, z reserved (not read), w opacity
+    vec4 uv_transform; // xy offset, zw scale
+    uvec4 textures;
+    uvec4 meta;        // x flags (bit 0 alpha mask), y gbuffer flags, z/w float bits
+    float alpha_cutoff;
+    // Three scalars, not `vec3 pad;`: std430 aligns a vec3 to 16, which would put the padding at
+    // offset 96 and round the struct to 112 while the C++ record stays 96 bytes. With scalars the
+    // remaining 12 bytes sit at 84/88/92 and the array stride is exactly 96.
+    float pad0;
+    float pad1;
+    float pad2;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer TriangleBuffer {
+    TriangleRecord triangles[];
+} triangle_buffer;
+
+layout(set = 0, binding = 1, std430) buffer DepthBuffer {
+    uint depth[];
+} depth_buffer;
+
+layout(set = 0, binding = 2, std430) buffer IdBuffer {
+    uint triangle[];
+} id_buffer;
+
+layout(set = 0, binding = 3, std430) buffer StatsBuffer {
+    uint stats[];
+} stats_buffer;
+
+layout(set = 0, binding = 5, std430) readonly buffer MaterialBuffer {
+    MaterialRecord materials[];
+} material_buffer;
+
+// Per-triangle skin input and resolved clip positions. Static triangles never read this record,
+// so only a scene with a skinned or world-position-offset triangle uploads the full table.
+struct SkinTriangle {
+    vec4 bind_p[3];
+    vec4 prev_bind_p[3];
+    vec4 joints[3];
+    vec4 weights[3];
+    vec4 wpo;
+    vec4 prev_wpo;
+    // Per-corner addition to wpo/prev_wpo: the effective offset at a corner is wpo + wpo_corner.
+    vec4 wpo_corner[3];
+    vec4 prev_wpo_corner[3];
+    uvec4 meta; // x current palette, y previous palette, z triangle flags, w reserved
+    vec4 clip_p[3];
+    vec4 prev_clip_p[3];
+};
+
+layout(set = 0, binding = 7, std430) buffer SkinTriangles {
+    SkinTriangle skins[];
+} skin_buffer;
+
+// One compact skin-record slot per submitted triangle, assigned in submission order. Only
+// positional (Skinned or WorldPositionOffset) triangles are looked up; a static triangle's entry
+// is kNoSkinRecord and is never read. A stale or out-of-range slot is also treated as absent, so
+// the vertex stage falls back to the triangle record's baked bind positions instead of reading
+// past the skin table.
+layout(set = 0, binding = 9, std430) readonly buffer SkinIndexBuffer {
+    uint index[];
+} skin_index_buffer;
+
+// Header matrices[0..1] are the current and previous view-projection. Palette k starts at
+// 2 + k * kMaxSkinBones; entries are padded with identity.
+layout(set = 0, binding = 8, std430) readonly buffer SkinPaletteBuffer {
+    mat4 matrices[];
+} skin_palette_buffer;
+
+#if defined(STRATA_SW_ALPHA_TEXTURED) && STRATA_SW_ALPHA_TEXTURED
+// The same combined-image-sampler array the GBuffer resolve binds: slot 0 is the 1x1 fallback,
+// slots 1..N are the uploaded material textures.
+layout(set = 0, binding = 6) uniform sampler2D material_textures[];
+#endif
+
+layout(push_constant) uniform StrataSwRasterPush {
+    uvec4 extent_mode;      // width, height, mode (0 depth, 1 id), flags (bit 0 cull backfaces)
+    uvec4 triangle_range;   // x = base triangle, y = count in this dispatch
+    uvec4 material_texture; // x material count, y bound texture slots, z palette count
+} pc;
+
+const uint kDepthMax = 0x00FFFFFFu;
+const uint kNoTexture = 0xFFFFFFFFu;
+const uint kNoPalette = 0xFFFFFFFFu;
+const uint kNoSkinRecord = 0xFFFFFFFFu;
+const uint kAlphaMask = 1u;
+const uint kSkinned = 4u;
+const uint kWorldPositionOffset = 8u;
+const uint kPreviousPosition = 2u;
+const uint kMaxSkinBones = 128u;
+
+shared uint group_hit;
+
+float edge_function(vec2 a, vec2 b, vec2 p) {
+    return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+}
+
+// Screen space grows down: top edges run left-to-right, left edges run upwards.
+bool is_top_left(vec2 a, vec2 b) {
+    vec2 d = b - a;
+    return d.y < 0.0 || (d.y == 0.0 && d.x > 0.0);
+}
+
+bool inside_edge(float edge, vec2 a, vec2 b) {
+    if (edge > 0.0) {
+        return true;
+    }
+    if (edge < 0.0) {
+        return false;
+    }
+    return is_top_left(a, b);
+}
+
+// Backfaces keep the original vertex order and have negative area. Flip the edge and
+// endpoints so the same top-left rule applies; the CPU rasterizer uses this exact form.
+bool inside_edge_signed(float edge, float area, vec2 a, vec2 b) {
+    if (area > 0.0) {
+        return inside_edge(edge, a, b);
+    }
+    return inside_edge(-edge, b, a);
+}
+
+uint quantise_depth(float z) {
+    if (!(z > 0.0)) {
+        return 0u;
+    }
+    if (z >= 1.0) {
+        return kDepthMax;
+    }
+    return uint(z * float(kDepthMax) + 0.5);
+}
+
+// True when the fragment survives the material's alpha test. The flag-clear and
+// missing/out-of-range cases are opaque, never a missing pixel.
+bool alpha_pass(uint material_id, vec2 uv) {
+    if (material_id >= pc.material_texture.x) {
+        return true;
+    }
+    MaterialRecord material = material_buffer.materials[material_id];
+    if ((material.meta.x & kAlphaMask) == 0u) {
+        return true;
+    }
+    uint slot = material.textures.w;
+#if defined(STRATA_SW_ALPHA_TEXTURED) && STRATA_SW_ALPHA_TEXTURED
+    if (slot == kNoTexture || slot >= pc.material_texture.y) {
+        return true;
+    }
+    vec2 transformed_uv = uv * material.uv_transform.zw + material.uv_transform.xy;
+    // No derivatives exist in a compute stage, so pin mip 0 explicitly: the same level the CPU
+    // oracle samples and the level the resolve selects at magnification. The sampler object
+    // (linear filtering, repeat wrap) is shared with the GBuffer resolve.
+    float alpha = textureLod(material_textures[nonuniformEXT(slot)], transformed_uv, 0.0).a *
+                  material.base_color.a;
+    // pbr.frag discards only when the sampled alpha is below the cutoff; NaN keeps the fragment.
+    return !(alpha < material.alpha_cutoff);
+#else
+    // The untextured permutation has no sampled-image array, so a mask cannot be evaluated and
+    // every material stays opaque.
+    return true;
+#endif
+}
+
+// Linear blend with the same index clamp and accumulation order as whale_skin_matrix() in
+// skinning.glsl. An out-of-range palette reads the bind position unchanged; entries past the
+// uploaded bone count are identity because the palette was padded on upload.
+vec3 skin_position(vec3 bind_position, vec4 joints, vec4 weights, uint palette) {
+    if (palette >= pc.material_texture.z) {
+        return bind_position;
+    }
+    // Clamp in float space before the int conversion: converting NaN or an out-of-range float to
+    // int is undefined, and the CPU mirror maps any non-finite joint to index 0. The explicit
+    // isnan/isinf mask keeps the GPU deterministic for the same inputs.
+    vec4 rounded = clamp(joints + 0.5, vec4(0.0), vec4(float(kMaxSkinBones - 1u)));
+    bvec4 non_finite = bvec4(isnan(joints.x) || isinf(joints.x),
+                             isnan(joints.y) || isinf(joints.y),
+                             isnan(joints.z) || isinf(joints.z),
+                             isnan(joints.w) || isinf(joints.w));
+    rounded = mix(rounded, vec4(0.0), non_finite);
+    ivec4 indices = ivec4(rounded);
+    uint base = 2u + palette * kMaxSkinBones;
+    mat4 skin = weights.x * skin_palette_buffer.matrices[base + uint(indices.x)] +
+                weights.y * skin_palette_buffer.matrices[base + uint(indices.y)] +
+                weights.z * skin_palette_buffer.matrices[base + uint(indices.z)] +
+                weights.w * skin_palette_buffer.matrices[base + uint(indices.w)];
+    return (skin * vec4(bind_position, 1.0)).xyz;
+}
+
+// Returns the compact skin-table slot for this triangle, or kNoSkinRecord when the triangle is
+// static, the side table is shorter than the triangle index, or the stored slot is outside the
+// skin table. The CPU mirror is strata_sw_resolve_skin_record().
+uint skin_record_slot(uint triangle_index, uint flags) {
+    if ((flags & (kSkinned | kWorldPositionOffset)) == 0u) {
+        return kNoSkinRecord;
+    }
+    if (triangle_index >= uint(skin_index_buffer.index.length())) {
+        return kNoSkinRecord;
+    }
+    uint slot = skin_index_buffer.index[triangle_index];
+    if (slot >= uint(skin_buffer.skins.length())) {
+        return kNoSkinRecord;
+    }
+    return slot;
+}
+
+// Vertex stage: current and previous clip positions. A static triangle copies the baked record
+// values bit-for-bit, which keeps the existing image unchanged. Skinned/WPO triangles evaluate
+// the bind position, optional linear blend, optional world-space offset, then the view-projection.
+void resolve_positions(uint skin_slot, TriangleRecord triangle,
+                       out vec4 clip[3], out vec4 prev_clip[3]) {
+    uint flags = triangle.meta.z;
+    bool skinned = (flags & kSkinned) != 0u;
+    bool world_offset = (flags & kWorldPositionOffset) != 0u;
+    if (skin_slot == kNoSkinRecord || (!skinned && !world_offset)) {
+        clip[0] = triangle.p0;
+        clip[1] = triangle.p1;
+        clip[2] = triangle.p2;
+        prev_clip[0] = triangle.prev_p0;
+        prev_clip[1] = triangle.prev_p1;
+        prev_clip[2] = triangle.prev_p2;
+        return;
+    }
+
+    SkinTriangle skin = skin_buffer.skins[skin_slot];
+    uint current_palette = skin.meta.x;
+    uint previous_palette = skin.meta.y == kNoPalette ? current_palette : skin.meta.y;
+    for (uint corner = 0u; corner < 3u; ++corner) {
+        vec3 bind_position = skin.bind_p[corner].xyz;
+        vec3 position = bind_position;
+        if (skinned) {
+            position = skin_position(bind_position, skin.joints[corner], skin.weights[corner],
+                                     current_palette);
+        }
+        if (world_offset) {
+            position += skin.wpo.xyz + skin.wpo_corner[corner].xyz;
+        }
+        clip[corner] = skin_palette_buffer.matrices[0] * vec4(position, 1.0);
+        // The previous clip always uses the previous view-projection. The upload collapses the
+        // previous vertex/palette/WPO to the current values when the PreviousPosition flag is
+        // clear or no previous view exists, so a positional triangle still gets camera-only
+        // motion instead of a hard zero.
+        vec3 previous_bind = skin.prev_bind_p[corner].xyz;
+        vec3 previous_position = previous_bind;
+        if (skinned) {
+            previous_position = skin_position(previous_bind, skin.joints[corner],
+                                              skin.weights[corner], previous_palette);
+        }
+        if (world_offset) {
+            previous_position += skin.prev_wpo.xyz + skin.prev_wpo_corner[corner].xyz;
+        }
+        prev_clip[corner] =
+            skin_palette_buffer.matrices[1] * vec4(previous_position, 1.0);
+    }
+}
+
+void write_fragment(uvec2 pixel, uint quantised, uint triangle_id, inout uint fragments) {
+    uint index = pixel.y * pc.extent_mode.x + pixel.x;
+    if (pc.extent_mode.z == 0u) {
+        atomicMin(depth_buffer.depth[index], quantised);
+    } else if (depth_buffer.depth[index] == quantised) {
+        atomicMin(id_buffer.triangle[index], triangle_id);
+    }
+    ++fragments;
+}
+
+void main() {
+    if (gl_WorkGroupID.x >= pc.triangle_range.y) {
+        return;
+    }
+    uint triangle_index = pc.triangle_range.x + gl_WorkGroupID.x;
+    if (triangle_index >= uint(triangle_buffer.triangles.length())) {
+        return;
+    }
+    if (gl_LocalInvocationIndex == 0u) {
+        group_hit = 0u;
+    }
+    barrier();
+
+    TriangleRecord triangle = triangle_buffer.triangles[triangle_index];
+    uint triangle_id = triangle_index + 1u;
+    bool cull_backfaces = (pc.extent_mode.w & 1u) != 0u &&
+                          (triangle.meta.z & 1u) == 0u;
+    uint skin_slot = skin_record_slot(triangle_index, triangle.meta.z);
+    bool has_skin_record = skin_slot != kNoSkinRecord;
+
+    vec4 clip[3];
+    vec4 prev_clip[3];
+    if (pc.extent_mode.z == 0u) {
+        // The depth dispatch owns the vertex stage: static records are copied verbatim, skinned
+        // and WPO records are resolved here. The id dispatch and the fragment resolve read the
+        // same values after the Compute -> Compute barrier. Only the workgroup's first lane
+        // stores the shared result; every lane still keeps its own copy for the raster walk.
+        resolve_positions(skin_slot, triangle, clip, prev_clip);
+        if (has_skin_record && gl_LocalInvocationIndex == 0u) {
+            skin_buffer.skins[skin_slot].clip_p[0] = clip[0];
+            skin_buffer.skins[skin_slot].clip_p[1] = clip[1];
+            skin_buffer.skins[skin_slot].clip_p[2] = clip[2];
+            skin_buffer.skins[skin_slot].prev_clip_p[0] = prev_clip[0];
+            skin_buffer.skins[skin_slot].prev_clip_p[1] = prev_clip[1];
+            skin_buffer.skins[skin_slot].prev_clip_p[2] = prev_clip[2];
+        }
+    } else if (has_skin_record) {
+        SkinTriangle resolved = skin_buffer.skins[skin_slot];
+        clip[0] = resolved.clip_p[0];
+        clip[1] = resolved.clip_p[1];
+        clip[2] = resolved.clip_p[2];
+        prev_clip[0] = resolved.prev_clip_p[0];
+        prev_clip[1] = resolved.prev_clip_p[1];
+        prev_clip[2] = resolved.prev_clip_p[2];
+    } else {
+        // A static triangle (or one whose side-table slot is out of range) never touches the skin
+        // table, so its lazy one-entry allocation is safe.
+        clip[0] = triangle.p0;
+        clip[1] = triangle.p1;
+        clip[2] = triangle.p2;
+        prev_clip[0] = triangle.prev_p0;
+        prev_clip[1] = triangle.prev_p1;
+        prev_clip[2] = triangle.prev_p2;
+    }
+    vec2 screen[3];
+    float depth[3];
+    vec2 viewport = vec2(pc.extent_mode.xy);
+    for (uint corner = 0u; corner < 3u; ++corner) {
+        // Mirror the CPU contract: reject a non-finite clip position instead of
+        // letting an Inf/NaN bounding box reach the integer pixel loop.
+        if (!(clip[corner].w > 1.0e-6) || any(isnan(clip[corner])) ||
+            any(isinf(clip[corner]))) {
+            return;
+        }
+        vec2 ndc = clip[corner].xy / clip[corner].w;
+        screen[corner] = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * viewport;
+        depth[corner] = clamp(clip[corner].z / clip[corner].w, 0.0, 1.0);
+    }
+
+    // Mirror the CPU guard: a finite clip position can still yield an infinite screen
+    // coordinate when w is near the floor. Huge finite values also make the float-to-int
+    // bounding-box casts undefined in GLSL.
+    for (uint corner = 0u; corner < 3u; ++corner) {
+        if (any(isnan(screen[corner])) || any(isinf(screen[corner])) ||
+            any(greaterThan(abs(screen[corner]), vec2(1.0e7)))) {
+            return;
+        }
+    }
+
+    float area = edge_function(screen[0], screen[1], screen[2]);
+    if (area == 0.0 || isnan(area) || isinf(area)) {
+        return;
+    }
+    if (area < 0.0 && cull_backfaces) {
+        return;
+    }
+    // No vertex swap: keep the signed area and let inside_edge_signed apply the
+    // top-left rule. Swapping here made the GPU edge arithmetic differ in floating
+    // point from the CPU rasterizer and the resolve, which read the unswapped record.
+    float inv_area = 1.0 / area;
+    float clip_w[3] = {clip[0].w, clip[1].w, clip[2].w};
+
+    vec2 minimum = min(screen[0], min(screen[1], screen[2]));
+    vec2 maximum = max(screen[0], max(screen[1], screen[2]));
+    int min_x = max(0, int(floor(minimum.x)));
+    int min_y = max(0, int(floor(minimum.y)));
+    int max_x = min(int(pc.extent_mode.x) - 1, int(ceil(maximum.x)) - 1);
+    int max_y = min(int(pc.extent_mode.y) - 1, int(ceil(maximum.y)) - 1);
+
+    uint fragments = 0u;
+    if (min_x <= max_x && min_y <= max_y) {
+        uint width = uint(max_x - min_x + 1);
+        uint height = uint(max_y - min_y + 1);
+        uint count = width * height;
+        for (uint i = gl_LocalInvocationIndex; i < count; i += 64u) {
+            ivec2 pixel = ivec2(min_x + int(i % width), min_y + int(i / width));
+            vec2 sample_position = vec2(pixel) + vec2(0.5);
+            float e0 = edge_function(screen[1], screen[2], sample_position);
+            float e1 = edge_function(screen[2], screen[0], sample_position);
+            float e2 = edge_function(screen[0], screen[1], sample_position);
+            if (!inside_edge_signed(e0, area, screen[1], screen[2]) ||
+                !inside_edge_signed(e1, area, screen[2], screen[0]) ||
+                !inside_edge_signed(e2, area, screen[0], screen[1])) {
+                continue;
+            }
+            // This pixel centre is geometrically covered. Record that before the alpha test:
+            // `group_hit` gates the centroid fallback, and a covered-but-cut centre must not
+            // send the triangle to its opaque centroid and invent a pixel. The fragment is
+            // still discarded from both atomic writes when the mask cuts it.
+            atomicOr(group_hit, 1u);
+            // Perspective-correct weights in the same order as the GBuffer resolve and the CPU
+            // reference, so the alpha test and the resolve attribute the same UV to a pixel.
+            vec3 bary = vec3(e0, e1, e2) * inv_area;
+            vec3 weight = bary / vec3(clip_w[0], clip_w[1], clip_w[2]);
+            float weight_sum = weight.x + weight.y + weight.z;
+            if (!(weight_sum > 0.0) || isnan(weight_sum) || isinf(weight_sum)) {
+                continue;
+            }
+            vec3 lambda = weight / weight_sum;
+            vec2 uv = triangle.uv0.xy * lambda.x + triangle.uv1.xy * lambda.y +
+                      triangle.uv2.xy * lambda.z;
+            if (!alpha_pass(triangle.meta.w, uv)) {
+                if (pc.extent_mode.z == 0u) {
+                    atomicAdd(stats_buffer.stats[3], 1u);
+                }
+                continue;
+            }
+            float z = (e0 * depth[0] + e1 * depth[1] + e2 * depth[2]) * inv_area;
+            uint quantised = quantise_depth(z);
+            write_fragment(uvec2(pixel), quantised, triangle_id, fragments);
+        }
+    }
+    barrier();
+
+    // Sub-pixel fallback. A triangle smaller than one pixel can miss every centre; evaluate
+    // its centroid once so it still produces a visible fragment. `group_hit` is geometric
+    // coverage, so a triangle whose only covered centre was alpha-cut owns no pixel here.
+    if (group_hit == 0u && gl_LocalInvocationIndex == 0u) {
+        vec2 center_point = (screen[0] + screen[1] + screen[2]) / 3.0;
+        ivec2 pixel = ivec2(floor(center_point));
+        if (pixel.x >= 0 && pixel.y >= 0 && pixel.x < int(pc.extent_mode.x) &&
+            pixel.y < int(pc.extent_mode.y)) {
+            // The centroid barycentrics are exactly 1/3; the perspective weights and the alpha
+            // test match strata_sw_resolve_gbuffer_cpu's fallback branch.
+            vec3 weight = vec3(1.0 / 3.0) / vec3(clip_w[0], clip_w[1], clip_w[2]);
+            float weight_sum = weight.x + weight.y + weight.z;
+            vec3 lambda = vec3(1.0 / 3.0);
+            if (weight_sum > 0.0 && !isnan(weight_sum) && !isinf(weight_sum)) {
+                lambda = weight / weight_sum;
+            }
+            vec2 uv = triangle.uv0.xy * lambda.x + triangle.uv1.xy * lambda.y +
+                      triangle.uv2.xy * lambda.z;
+            if (!alpha_pass(triangle.meta.w, uv)) {
+                // A fully cut-out sub-pixel triangle produces no fragment at all. The counter
+                // tracks pixel-centre samples, so the fallback probe is not counted.
+            } else {
+                float z = (depth[0] + depth[1] + depth[2]) / 3.0;
+                uint quantised = quantise_depth(z);
+                write_fragment(uvec2(pixel), quantised, triangle_id, fragments);
+                // Count the fallback once per triangle: only the depth dispatch reports it, so
+                // the CPU and GPU counters have the same meaning.
+                if (pc.extent_mode.z == 0u) {
+                    atomicAdd(stats_buffer.stats[2], 1u);
+                }
+            }
+        }
+    }
+    if (fragments != 0u) {
+        atomicAdd(stats_buffer.stats[0], fragments);
+    }
+}

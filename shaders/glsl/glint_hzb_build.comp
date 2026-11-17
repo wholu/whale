@@ -1,0 +1,47 @@
+#version 450
+
+// Glint P1 hierarchical-Z build. Level 0 copies the full-resolution NDC depth; each later level
+// stores the maximum NDC depth of a 2 x 2 block of the previous level. A max pyramid is
+// conservative for occlusion: if a ray is behind the maximum it is behind every surface in the
+// cell, so the traversal may skip the whole cell. Levels live in one flat R32F storage buffer;
+// the trace pass derives the same offsets from the viewport dimensions.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer GlintHzb {
+    float data[];
+} hzb;
+
+layout(set = 0, binding = 1) uniform sampler2D depth_tex;
+
+layout(push_constant) uniform GlintHzbPush {
+    uvec4 a; // level, width, height, destination offset
+    uvec4 b; // previous offset, previous width, previous height, enabled
+} pc;
+
+void main() {
+    if (pc.b.w == 0u) {
+        return;
+    }
+    uvec2 position = gl_GlobalInvocationID.xy;
+    if (position.x >= pc.a.y || position.y >= pc.a.z) {
+        return;
+    }
+    uint destination = pc.a.w + position.y * pc.a.y + position.x;
+    if (pc.a.x == 0u) {
+        // Level 0 is the full-resolution source depth. The far plane encodes as 0 ("empty"),
+        // so a max over a mixed cell keeps the nearest real surface depth.
+        float source = texelFetch(depth_tex, ivec2(position), 0).r;
+        hzb.data[destination] = source < 0.9999 ? source : 0.0;
+        return;
+    }
+    float maximum = 0.0;
+    for (uint oy = 0u; oy < 2u; ++oy) {
+        for (uint ox = 0u; ox < 2u; ++ox) {
+            uint x = min(position.x * 2u + ox, pc.b.y - 1u);
+            uint y = min(position.y * 2u + oy, pc.b.z - 1u);
+            maximum = max(maximum, hzb.data[pc.b.x + y * pc.b.y + x]);
+        }
+    }
+    hzb.data[destination] = maximum;
+}

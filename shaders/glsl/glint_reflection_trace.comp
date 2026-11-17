@@ -1,0 +1,350 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Glint L2 half-resolution rough reflection trace. One invocation per half-res pixel.
+//
+//   1. reconstruct the view/world position and the GBuffer normal,
+//   2. sample a GGX visible-normal half vector (Heitz 2018),
+//   3. march the screen-space depth buffer against the previous frame's lit colour,
+//   4. on a miss, trace the box-proxy scene and read surface-cache radiance,
+//   5. write rgb = reflection colour, a = confidence.
+//
+// Diffuse GI is unchanged: this pass is specular-only and the composite adds it to the deferred
+// lit image. The cache is never sampled closer than 10 cm to the origin, which prevents the
+// reflection from reading the pixel's own surface.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "glint_surface.glsl"
+
+layout(set = 0, binding = 11) uniform sampler2D depth_tex;
+layout(set = 0, binding = 12) uniform sampler2D normal_tex;
+layout(set = 0, binding = 13) uniform sampler2D material_tex;
+layout(set = 0, binding = 14) uniform sampler2D scene_history;
+layout(set = 0, binding = 15, rgba16f) uniform writeonly image2D out_reflection;
+layout(set = 0, binding = 16, std430) readonly buffer GlintHzb {
+    float data[];
+} hzb;
+
+vec3 world_from_depth(vec2 uv, float depth) {
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 world = sp.inverse_view_projection * clip;
+    return world.xyz / max(world.w, 1.0e-6);
+}
+
+vec3 view_from_world(vec3 world_position) {
+    return (sp.view * vec4(world_position, 1.0)).xyz;
+}
+
+vec3 world_from_view(vec3 view_position) {
+    vec4 world = inverse(sp.view) * vec4(view_position, 1.0);
+    return world.xyz;
+}
+
+vec2 project_view(vec3 view_position) {
+    vec4 clip = sp.projection * vec4(view_position, 1.0);
+    vec2 ndc = clip.xy / max(clip.w, 1.0e-5);
+    return vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+}
+
+float project_view_depth(vec3 view_position) {
+    vec4 clip = sp.projection * vec4(view_position, 1.0);
+    return clip.z / max(clip.w, 1.0e-5);
+}
+
+// HZB level dimensions and flat-buffer offset. The offsets are reproduced exactly in the build
+// pass and in the CPU test mirror.
+void hzb_level_size(uint level, out uint width, out uint height, out uint offset) {
+    width = uint(sp.viewport.x);
+    height = uint(sp.viewport.y);
+    offset = 0u;
+    for (uint index = 0u; index < level; ++index) {
+        offset += width * height;
+        width = max(width / 2u, 1u);
+        height = max(height / 2u, 1u);
+    }
+}
+
+vec2 project_ndc(vec3 view_position) {
+    vec4 clip = sp.projection * vec4(view_position, 1.0);
+    return clip.xy / max(clip.w, 1.0e-5);
+}
+
+// Conservative max-HZB screen traversal. The ray advances one cell while it is behind every
+// surface in that cell (ray depth > max depth) and descends a level when the cell may occlude.
+// Level 0 accepts a hit within the NDC thickness. Returns false on a miss or when the segment
+// leaves the screen. Our own implementation of the hierarchical-Z contract (Greene 1993 /
+// Wyman 2016); the reference engine's shader was not used.
+bool glint_trace_hzb(vec2 start_uv, vec2 end_uv, float start_depth, float end_depth,
+                     out float out_t) {
+    out_t = 1.0;
+    uint levels = sp.counts.y;
+    if (levels == 0u) {
+        return false;
+    }
+    vec2 size = vec2(sp.viewport.xy);
+    vec2 start = start_uv * size;
+    vec2 end = end_uv * size;
+    vec2 delta = end - start;
+    float length_px = length(delta);
+    if (length_px < 1.0e-3) {
+        return false;
+    }
+    uint level = 0u;
+    float t = 0.0;
+    float step = 1.0 / length_px;
+    float thickness = 0.02;
+    for (uint iteration = 0u; iteration < 256u && t < 1.0; ++iteration) {
+        vec2 position = start + delta * t;
+        if (position.x < 0.0 || position.y < 0.0 || position.x >= size.x ||
+            position.y >= size.y) {
+            return false;
+        }
+        uint width;
+        uint height;
+        uint offset;
+        hzb_level_size(level, width, height, offset);
+        float cell = float(1u << level);
+        uint x = min(uint(position.x / cell), width - 1u);
+        uint y = min(uint(position.y / cell), height - 1u);
+        float maximum = hzb.data[offset + y * width + x];
+        float ray_depth = mix(start_depth, end_depth, t);
+        bool potential = maximum > 0.0 && ray_depth <= maximum + thickness;
+        if (potential && level > 0u) {
+            --level;
+            continue;
+        }
+        if (potential && level == 0u && ray_depth >= maximum - thickness) {
+            out_t = t;
+            return true;
+        }
+        t += step * max(cell, 1.0);
+        if (level + 1u < levels) {
+            ++level;
+        }
+    }
+    return false;
+}
+
+float smoothstep01(float edge0, float edge1, float value) {
+    float t = clamp((value - edge0) / max(edge1 - edge0, 1.0e-6), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Heitz, "Sampling the GGX Distribution of Visible Normals" (JCGT 2018).
+vec3 sample_ggx_vndf(vec3 view_direction, vec3 normal, float alpha, vec2 u) {
+    vec3 v = normalize(mat3(1.0) * view_direction);
+    vec3 t1 = normalize(cross(abs(normal.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0),
+                              normal));
+    vec3 t2 = cross(normal, t1);
+    mat3 to_local = mat3(t1, t2, normal);
+    vec3 local_v = to_local * v;
+    local_v = normalize(vec3(alpha * local_v.x, alpha * local_v.y, local_v.z));
+    float lensq = local_v.x * local_v.x + local_v.y * local_v.y;
+    vec3 t1v = lensq > 0.0 ? vec3(-local_v.y, local_v.x, 0.0) / sqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 t2v = cross(local_v, t1v);
+    float r = sqrt(u.x);
+    float phi = 2.0 * GLINT_SURFACE_PI * u.y;
+    vec3 t = r * cos(phi) * t1v + r * sin(phi) * t2v;
+    float s = 0.5 * (1.0 + local_v.z);
+    t = t * s + local_v;
+    vec3 local_h = normalize(t);
+    local_h = normalize(vec3(alpha * local_h.x, alpha * local_h.y, max(local_h.z, 1.0e-4)));
+    vec3 world_h = to_local * local_h;
+    return reflect(-v, world_h);
+}
+
+float hash_float(uint value) {
+    value ^= value >> 16u;
+    value *= 0x7FEB352Du;
+    value ^= value >> 15u;
+    value *= 0x846CA68Bu;
+    value ^= value >> 16u;
+    return float(value & 0xFFFFu) / 65536.0;
+}
+
+void main() {
+    ivec2 half_size = ivec2(sp.viewport.zw);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= half_size.x || pixel.y >= half_size.y) {
+        return;
+    }
+    ivec2 full_size = ivec2(sp.viewport.xy);
+    ivec2 full_pixel = min(pixel * 2 + ivec2(1, 1), full_size - ivec2(1, 1));
+    vec2 uv = (vec2(full_pixel) + 0.5) / vec2(full_size);
+    float depth = texelFetch(depth_tex, full_pixel, 0).r;
+    if (depth >= 0.9999) {
+        imageStore(out_reflection, pixel, vec4(0.0));
+        return;
+    }
+    vec3 world_position = world_from_depth(uv, depth);
+    vec3 view_position = view_from_world(world_position);
+    vec4 normal_sample = texelFetch(normal_tex, full_pixel, 0);
+    vec3 world_normal = normalize(normal_sample.xyz);
+    vec3 view_normal = normalize(mat3(sp.view) * world_normal);
+    float roughness = texelFetch(material_tex, full_pixel, 0).r;
+    if (roughness > sp.misc.z) {
+        imageStore(out_reflection, pixel, vec4(0.0));
+        return;
+    }
+
+    vec3 view_direction = normalize(view_position);
+    vec2 seed = vec2(hash_float(uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + uint(sp.camera_position.w)),
+                     hash_float(uint(pixel.x) * 3319u + uint(pixel.y) * 6151u + 17u));
+    float alpha = max(roughness * roughness, 0.002);
+    vec3 reflection_view = sample_ggx_vndf(-view_direction, view_normal, alpha, seed);
+    if (dot(reflection_view, view_normal) <= 0.0) {
+        reflection_view = reflect(view_direction, view_normal);
+    }
+    vec3 origin = view_position + view_normal * (0.02 + 0.01 * roughness);
+    float max_distance = max(sp.ambient.w, 5.0);
+    vec3 end = origin + reflection_view * max_distance;
+    if (end.z > -0.1) {
+        float denominator = end.z - origin.z;
+        if (abs(denominator) < 1.0e-6) {
+            imageStore(out_reflection, pixel, vec4(0.0));
+            return;
+        }
+        float t = clamp((-0.1 - origin.z) / denominator, 0.0, 1.0);
+        end = origin + reflection_view * max_distance * t;
+        max_distance *= t;
+    }
+
+    vec2 start_uv = project_view(origin);
+    vec2 end_uv = project_view(end);
+    vec2 delta = end_uv - start_uv;
+    float t_begin = 0.0;
+    float t_end = 1.0;
+    for (int axis = 0; axis < 2; ++axis) {
+        float start = axis == 0 ? start_uv.x : start_uv.y;
+        float step = axis == 0 ? delta.x : delta.y;
+        if (abs(step) < 1.0e-7) {
+            if (start < 0.0 || start > 1.0) {
+                t_begin = 1.0;
+                t_end = 0.0;
+            }
+            continue;
+        }
+        float first = (0.0 - start) / step;
+        float second = (1.0 - start) / step;
+        t_begin = max(t_begin, min(first, second));
+        t_end = min(t_end, max(first, second));
+    }
+
+    bool screen_hit = false;
+    float hit_t = 0.0;
+    if (t_begin < t_end && max_distance > 1.0e-4) {
+        float previous_t = t_begin;
+        float low = t_begin;
+        float high = t_end;
+        float hzb_t = 1.0;
+        bool hierarchical = sp.counts.y != 0u &&
+                            glint_trace_hzb(start_uv, end_uv, project_view_depth(origin),
+                                            project_view_depth(end), hzb_t);
+        if (hierarchical) {
+            float clipped = clamp(hzb_t, t_begin, t_end);
+            low = max(clipped - 0.05, t_begin);
+            high = clipped;
+            screen_hit = true;
+            hit_t = high;
+        } else if (sp.counts.y == 0u) {
+            // R12 fallback: fixed 24-step linear march, kept for `--glint-hzb` off.
+            const int steps = 24;
+            for (int index = 1; index <= steps; ++index) {
+                float t = mix(t_begin, t_end, float(index) / float(steps));
+                vec2 sample_uv = start_uv + delta * t;
+                ivec2 sample_pixel = ivec2(sample_uv * vec2(full_size));
+                float sample_depth = texelFetch(depth_tex, sample_pixel, 0).r;
+                if (sample_depth >= 0.9999) {
+                    previous_t = t;
+                    continue;
+                }
+                vec3 hit_position = view_from_world(world_from_depth(sample_uv, sample_depth));
+                vec3 ray_position = origin + reflection_view * (max_distance * t);
+                float difference = hit_position.z - ray_position.z;
+                if (difference > 0.0 && difference < 0.35) {
+                    low = previous_t;
+                    high = t;
+                    screen_hit = true;
+                    hit_t = high;
+                    break;
+                }
+                previous_t = t;
+            }
+        }
+        if (screen_hit) {
+            // Four bisection refinements against the full-resolution depth sharpen both the HZB
+            // and the linear hit to the same sub-pixel crossing.
+            for (int refine = 0; refine < 4; ++refine) {
+                float mid = (low + high) * 0.5;
+                vec2 mid_uv = start_uv + delta * mid;
+                ivec2 mid_pixel = ivec2(mid_uv * vec2(full_size));
+                float mid_depth = texelFetch(depth_tex, mid_pixel, 0).r;
+                if (mid_depth >= 0.9999) {
+                    low = mid;
+                    continue;
+                }
+                vec3 mid_hit = view_from_world(world_from_depth(mid_uv, mid_depth));
+                vec3 mid_ray = origin + reflection_view * (max_distance * mid);
+                if (mid_hit.z > mid_ray.z) {
+                    high = mid;
+                } else {
+                    low = mid;
+                }
+            }
+            hit_t = high;
+        }
+    }
+
+    if (screen_hit) {
+        vec2 hit_uv = start_uv + delta * hit_t;
+        float margin = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
+        float edge = smoothstep01(0.0, 0.06, margin);
+        float distance_fade = 1.0 - smoothstep01(0.75, 1.0, hit_t);
+        vec3 color = textureLod(scene_history, hit_uv, 0.0).rgb;
+        imageStore(out_reflection, pixel, vec4(color, clamp(edge * distance_fade, 0.0, 1.0)));
+        return;
+    }
+
+    // Cache fallback: trace the box proxies in world space and read the card atlas at the hit.
+    // world_position comes from the depth reconstruction above.
+    vec3 world_direction = normalize(world_from_view(origin + reflection_view) - world_position);
+    world_position += world_normal * 0.03;
+    vec3 hit_normal;
+    uint box;
+    float distance = max_distance;
+    bool two_sided = (sp.counts.w & 1u) != 0u;
+    bool box_hit = two_sided
+                       ? glint_trace_boxes_two_sided(world_position, world_direction, distance,
+                                                     distance, hit_normal, box)
+                       : glint_trace_boxes(world_position, world_direction, distance, distance,
+                                           hit_normal, box);
+    if (box_hit) {
+        vec3 hit_position = world_position + world_direction * distance;
+        vec3 radiance;
+        vec3 albedo;
+        float cache_depth;
+        bool cache_hit =
+            two_sided
+                ? glint_sample_cache_radiance_two_sided(hit_position + hit_normal * 0.03,
+                                                        hit_normal, radiance, albedo, cache_depth)
+                : glint_sample_cache_radiance(hit_position + hit_normal * 0.03, hit_normal,
+                                              radiance, albedo, cache_depth);
+        if (cache_hit) {
+            imageStore(out_reflection, pixel, vec4(radiance, 0.75));
+            return;
+        }
+        vec3 ambient = glint_fallback_e_over_pi(hit_position, hit_normal);
+        vec3 color = glint_box_albedo(box) * ambient + vec3(glint_box_emissive(box));
+        imageStore(out_reflection, pixel, vec4(color, 0.35));
+        return;
+    }
+
+    vec3 sky = glint_fallback_e_over_pi(world_position + world_direction * 4.0, world_direction);
+    imageStore(out_reflection, pixel, vec4(sky, 0.15));
+}
+
+
+
+
+

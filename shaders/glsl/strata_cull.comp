@@ -1,0 +1,647 @@
+#version 450
+
+// Strata cluster cut and indirect-argument compaction.
+//
+// One invocation per cluster. The selected set is the same top-down DAG cut the
+// CPU implements: a node is drawn when its parent is above the error threshold
+// and the node is a leaf or within the threshold. Frustum culling is a
+// conservative sphere test against the six clip planes.
+//
+// Two modes share the pipeline:
+//   mode 0 (main): selected clusters are tested against the previous-frame HZB. Rejected
+//                  indices are frozen into a compact list.
+//   mode 1 (repair): only that frozen list is re-tested against the *current-frame* HZB after
+//                  the opaque pass built it. Survivors fill a second indirect argument list.
+// Both write the same kind of draw argument; the sample issues two indirect draws (one per
+// list). A cluster can appear in at most one list, so the pair never double-draws.
+
+layout(local_size_x = 64) in;
+
+struct Cluster {
+    uint first_index;
+    uint index_count;
+    uint level;
+    uint page;
+    float center_x;
+    float center_y;
+    float center_z;
+    float radius;
+    float error;
+    int cone;
+    uint child_offset;
+    uint child_count;
+    uint parent;
+    float bounds_min_x;
+    float bounds_min_y;
+    float bounds_min_z;
+    float bounds_max_x;
+    float bounds_max_y;
+    float bounds_max_z;
+    uint vertex_count;
+    uint material_index;
+    uint reserved;
+};
+
+layout(std140, binding = 0) uniform StrataParams {
+    mat4 view_projection;
+    mat4 model;
+    vec4 eye_near;      // eye xyz, near plane
+    vec4 forward_tan;   // forward xyz, tan(fov_y/2)
+    vec4 view_params;   // viewport height, error threshold px, full-res width, full-res height
+    uvec4 material;     // material index, cluster count, capacity, flags (bit 0 = half mip 0)
+    uvec4 hzb;          // mip 0 level count, mip 0 width, mip 0 height, enabled
+    uvec4 pages;        // enabled, virtual page count, clusters per page, slot words
+    // Cluster index range this dispatch covers: x = first index, y = count. A draw item's clusters
+    // are a contiguous run because the builder emits one run per submesh, so the cull pass can walk
+    // only that run instead of the whole table. y == 0 means "the whole table", which is what a
+    // cluster table without a per-material range reports.
+    uvec4 range;        // first cluster, cluster count, reserved, reserved
+} params;
+
+layout(std430, binding = 1) readonly buffer Clusters {
+    Cluster clusters[];
+};
+
+layout(std430, binding = 2) writeonly buffer DrawArgs {
+    uint args[];
+};
+
+layout(std430, binding = 3) coherent buffer DrawCount {
+    uint draw_count;
+};
+
+layout(std430, binding = 4) writeonly buffer VisibleClusters {
+    uint visible[];
+};
+
+// Previous-frame min/max depth pyramid built by strata_hzb_build.comp. x is the nearest covered
+// surface depth, y the farthest; y == 0 marks an empty or partially covered cell, which must
+// never occlude. The main mode binds the previous slot, repair binds the current one.
+layout(std430, binding = 5) readonly buffer HzbDepth {
+    vec2 hzb_texels[];
+} hzb_depth;
+
+// Main-pass rejections, in atomic compaction order. Repair reads only this list. An entry is the
+// (cluster, instance) pair that was rejected: the x lane is the cluster index the repair pass re-tests
+// and the y lane names the instance whose model was used, which is 0 for a single-instance culler.
+layout(std430, binding = 6) buffer RejectedClusters {
+    uvec2 rejected[];
+};
+
+layout(std430, binding = 7) coherent buffer RejectedCount {
+    uint rejected_count;
+};
+
+// Page residency. page_slots is the virtual->physical table (slot + 1, zero is
+// unmapped). page_words holds one fixed slot: a four-word page header followed
+// by clusters_per_page cluster records, each 22 words (88 bytes). The fallback
+// map resolves an unmapped cluster to the nearest ancestor in a resident page.
+layout(std430, binding = 8) readonly buffer PageTable {
+    uint page_slots[];
+} page_table;
+
+layout(std430, binding = 9) readonly buffer PagePool {
+    uint page_words[];
+} page_pool;
+
+layout(std430, binding = 10) readonly buffer FallbackClusters {
+    uint fallback_cluster[];
+} fallback_map;
+
+// One bit per cluster prevents two selected clusters from drawing the same
+// resident ancestor.
+layout(std430, binding = 11) buffer DrawnClusters {
+    uint drawn[];
+} drawn_clusters;
+
+#define STRATA_MAX_PAGE_REQUESTS 512u
+
+// Lane C.6: page requests. `params.material.w` bit 1 says whether this dispatch may write them. A
+// cluster whose own page is unmapped is exactly a page the cut wanted and did not get, which is where
+// the fallback resolution happens, so the request is recorded there. The list is unordered and may
+// repeat a page; the host deduplicates it before handing it to the residency update.
+layout(std430, binding = 14) writeonly buffer RequestPages {
+    uint requests[];
+} page_requests;
+
+layout(std430, binding = 15) coherent buffer RequestCount {
+    uint request_count;
+};
+
+// Lane C.3b: per-instance argument slots. `params.range.w` is the instance count; 0 keeps the
+// single-instance path, where neither buffer is read and args[].firstInstance stays the cluster index.
+// With instances, the cut walks the model list and writes one draw record per (cluster, instance):
+// firstInstance becomes the *slot*, and slots[] maps that slot back to the pair the vertex shader
+// needs.
+layout(std430, binding = 12) readonly buffer InstanceModels {
+    mat4 model[];
+} instance_models;
+
+layout(std430, binding = 13) writeonly buffer SlotTable {
+    uvec2 slot[];
+} slot_table;
+
+layout(push_constant) uniform StrataCullPush {
+    uvec4 mode; // x = 0 main, 1 repair
+} pc;
+
+const uint kNoParent = 0xFFFFFFFFu;
+
+bool sphere_visible(vec3 center, float radius) {
+    vec4 rows[4] = {
+        vec4(params.view_projection[0][0], params.view_projection[1][0],
+             params.view_projection[2][0], params.view_projection[3][0]),
+        vec4(params.view_projection[0][1], params.view_projection[1][1],
+             params.view_projection[2][1], params.view_projection[3][1]),
+        vec4(params.view_projection[0][2], params.view_projection[1][2],
+             params.view_projection[2][2], params.view_projection[3][2]),
+        vec4(params.view_projection[0][3], params.view_projection[1][3],
+             params.view_projection[2][3], params.view_projection[3][3]),
+    };
+    vec4 planes[6] = {
+        rows[3] + rows[0],
+        rows[3] - rows[0],
+        rows[3] + rows[1],
+        rows[3] - rows[1],
+        rows[2],
+        rows[3] - rows[2],
+    };
+    for (int index = 0; index < 6; ++index) {
+        vec3 normal = planes[index].xyz;
+        float length_sq = dot(normal, normal);
+        if (length_sq > 1.0e-20) {
+            float inverse = inversesqrt(length_sq);
+            normal *= inverse;
+            float plane_w = planes[index].w * inverse;
+            if (dot(normal, center) + plane_w < -radius) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void hzb_level_info(uint level, out uint width, out uint height, out uint offset) {
+    width = params.hzb.y;
+    height = params.hzb.z;
+    offset = 0u;
+    for (uint index = 0u; index < level; ++index) {
+        offset += width * height;
+        width = max(width / 2u, 1u);
+        height = max(height / 2u, 1u);
+    }
+}
+
+// Fully-covered texel range of one level for an inclusive full-resolution pixel rect. With a
+// half-resolution mip 0 each texel covers 2^(level+1) pixels; the mirror is
+// strata_hzb_texel_rect_cpu().
+bool hzb_rect(uint level, int px0, int py0, int px1, int py1, out ivec2 texel_min,
+              out ivec2 texel_max) {
+    uint level_width = 0u;
+    uint level_height = 0u;
+    uint level_offset = 0u;
+    hzb_level_info(level, level_width, level_height, level_offset);
+    int full_width = params.view_params.z > 0.0 ? int(params.view_params.z) : int(params.hzb.y);
+    int full_height = params.view_params.w > 0.0 ? int(params.view_params.w) : int(params.hzb.z);
+    uint shift = (params.material.w & 1u) != 0u ? level + 1u : level;
+    int span = int(1u << shift);
+    int last_x = min(int(level_width) * span - 1, full_width - 1);
+    int last_y = min(int(level_height) * span - 1, full_height - 1);
+    int cx0 = (px0 + span - 1) / span;
+    int cy0 = (py0 + span - 1) / span;
+    int cx1 = (px1 >= last_x) ? int(level_width) - 1 : (px1 + 1) / span - 1;
+    int cy1 = (py1 >= last_y) ? int(level_height) - 1 : (py1 + 1) / span - 1;
+    cx1 = min(cx1, int(level_width) - 1);
+    cy1 = min(cy1, int(level_height) - 1);
+    texel_min = ivec2(cx0, cy0);
+    texel_max = ivec2(cx1, cy1);
+    return cx1 >= cx0 && cy1 >= cy0 && cx0 < int(level_width) && cy0 < int(level_height);
+}
+
+uint hzb_level_offset(uint level) {
+    uint width = 0u;
+    uint height = 0u;
+    uint offset = 0u;
+    hzb_level_info(level, width, height, offset);
+    return offset;
+}
+
+// Conservative hierarchical occlusion test for one cluster AABB. The mirror is
+// strata_hzb_test_bounds_cpu() in engine/renderer/strata/StrataHzb.cpp.
+//
+// The world AABB is projected and rasterized to an inclusive pixel-centre rect. A coarse level
+// is chosen whose texels are fully covered by that rect; the box is rejected only when its
+// nearest depth is behind every covered cell's farthest depth. Near-plane crossings, sub-pixel
+// rects, screen-covering rects, empty cells and a disabled pyramid all return "visible", so the
+// HZB can only remove clusters the unfiltered cut already selected (monotonic).
+bool cluster_occluded(vec3 local_min, vec3 local_max, mat4 model) {
+    if (params.hzb.w == 0u || params.hzb.x == 0u) {
+        return false;
+    }
+    const uint level_count = min(params.hzb.x, 16u);
+    float width = params.view_params.z > 0.0 ? params.view_params.z : float(params.hzb.y);
+    float height = params.view_params.w > 0.0 ? params.view_params.w : float(params.hzb.z);
+    if (width < 1.0 || height < 1.0) {
+        return false;
+    }
+
+    float nearest = 1.0e30;
+    float min_x = 1.0e30;
+    float min_y = 1.0e30;
+    float max_x = -1.0e30;
+    float max_y = -1.0e30;
+    for (int corner = 0; corner < 8; ++corner) {
+        vec3 local = vec3((corner & 1) != 0 ? local_max.x : local_min.x,
+                          (corner & 2) != 0 ? local_max.y : local_min.y,
+                          (corner & 4) != 0 ? local_max.z : local_min.z);
+        vec4 clip = params.view_projection * (model * vec4(local, 1.0));
+        if (!(clip.w > 1.0e-4) || clip.z < 0.0) {
+            return false;
+        }
+        vec3 ndc = clip.xyz / clip.w;
+        min_x = min(min_x, (ndc.x * 0.5 + 0.5) * width);
+        max_x = max(max_x, (ndc.x * 0.5 + 0.5) * width);
+        min_y = min(min_y, (0.5 - ndc.y * 0.5) * height);
+        max_y = max(max_y, (0.5 - ndc.y * 0.5) * height);
+        nearest = min(nearest, ndc.z);
+    }
+    if (!(nearest >= 0.0) || nearest >= 1.0) {
+        return false;
+    }
+
+    // Pixel-centre footprint, then clamp to the view.
+    int px0 = int(ceil(min_x - 0.5));
+    int px1 = int(floor(max_x - 0.5));
+    int py0 = int(ceil(min_y - 0.5));
+    int py1 = int(floor(max_y - 0.5));
+    if (px1 < px0 || py1 < py0) {
+        return false;
+    }
+    px0 = clamp(px0, 0, int(width) - 1);
+    py0 = clamp(py0, 0, int(height) - 1);
+    px1 = clamp(px1, 0, int(width) - 1);
+    py1 = clamp(py1, 0, int(height) - 1);
+    if (px1 < px0 || py1 < py0) {
+        return false;
+    }
+    // Large-cluster fallback: rects that cover half the screen are the most likely to straddle a
+    // depth discontinuity and the most expensive to get wrong.
+    float area = float(px1 - px0 + 1) * float(py1 - py0 + 1);
+    if (area > 0.5 * width * height) {
+        return false;
+    }
+    float bias = 1.5e-4 + 2.0e-3 * max(nearest, 0.0);
+
+    uint chosen = 0u;
+    bool have_choice = false;
+    for (uint level = 0u; level < level_count; ++level) {
+        ivec2 texel_min;
+        ivec2 texel_max;
+        if (!hzb_rect(level, px0, py0, px1, py1, texel_min, texel_max)) {
+            break;
+        }
+        uint count = uint(texel_max.x - texel_min.x + 1) * uint(texel_max.y - texel_min.y + 1);
+        if (count > 64u) {
+            continue;
+        }
+        chosen = level;
+        have_choice = true;
+    }
+    if (!have_choice) {
+        return false;
+    }
+
+    for (int level = int(chosen); level >= 0; --level) {
+        ivec2 texel_min;
+        ivec2 texel_max;
+        if (!hzb_rect(uint(level), px0, py0, px1, py1, texel_min, texel_max)) {
+            break;
+        }
+        uint level_width = 0u;
+        uint level_height = 0u;
+        uint level_offset = 0u;
+        hzb_level_info(uint(level), level_width, level_height, level_offset);
+        uint count = uint(texel_max.x - texel_min.x + 1) * uint(texel_max.y - texel_min.y + 1);
+        if (count > 64u) {
+            break;
+        }
+        bool all_occluding = true;
+        for (int y = texel_min.y; y <= texel_max.y && all_occluding; ++y) {
+            for (int x = texel_min.x; x <= texel_max.x; ++x) {
+                vec2 cell_depth = hzb_depth.hzb_texels[level_offset + uint(y) * level_width +
+                                                       uint(x)];
+                if (!(cell_depth.y > 0.0) || !(nearest > cell_depth.y + bias)) {
+                    all_occluding = false;
+                    break;
+                }
+            }
+        }
+        if (all_occluding) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const uint kPageHeaderWords = 4u;
+const uint kPageClusterWords = 22u;
+
+// Reads the draw record of a cluster. Paged mode reads the resident slot; the
+// flat hierarchy table is only used for page ids, cut tests and parent walks.
+bool read_draw_cluster(uint index, out Cluster result) {
+    if (params.pages.x == 0u) {
+        result = clusters[index];
+        return true;
+    }
+    if (index >= params.material.y) {
+        return false;
+    }
+    uint page = clusters[index].page;
+    if (page >= params.pages.y) {
+        return false;
+    }
+    uint slot_plus_one = page_table.page_slots[page];
+    if (slot_plus_one == 0u) {
+        return false;
+    }
+    uint base = (slot_plus_one - 1u) * params.pages.w;
+    uint first_cluster = page_pool.page_words[base + 1u];
+    if (index < first_cluster) {
+        return false;
+    }
+    uint word = base + kPageHeaderWords + (index - first_cluster) * kPageClusterWords;
+    result.first_index = page_pool.page_words[word + 0u];
+    result.index_count = page_pool.page_words[word + 1u];
+    result.level = page_pool.page_words[word + 2u];
+    result.page = page_pool.page_words[word + 3u];
+    result.center_x = uintBitsToFloat(page_pool.page_words[word + 4u]);
+    result.center_y = uintBitsToFloat(page_pool.page_words[word + 5u]);
+    result.center_z = uintBitsToFloat(page_pool.page_words[word + 6u]);
+    result.radius = uintBitsToFloat(page_pool.page_words[word + 7u]);
+    result.error = uintBitsToFloat(page_pool.page_words[word + 8u]);
+    result.cone = int(page_pool.page_words[word + 9u]);
+    result.child_offset = page_pool.page_words[word + 10u];
+    result.child_count = page_pool.page_words[word + 11u];
+    result.parent = page_pool.page_words[word + 12u];
+    result.bounds_min_x = uintBitsToFloat(page_pool.page_words[word + 13u]);
+    result.bounds_min_y = uintBitsToFloat(page_pool.page_words[word + 14u]);
+    result.bounds_min_z = uintBitsToFloat(page_pool.page_words[word + 15u]);
+    result.bounds_max_x = uintBitsToFloat(page_pool.page_words[word + 16u]);
+    result.bounds_max_y = uintBitsToFloat(page_pool.page_words[word + 17u]);
+    result.bounds_max_z = uintBitsToFloat(page_pool.page_words[word + 18u]);
+    result.vertex_count = page_pool.page_words[word + 19u];
+    result.material_index = page_pool.page_words[word + 20u];
+    result.reserved = page_pool.page_words[word + 21u];
+    return true;
+}
+
+// Reserves one slot for `packed` = (gap << 26) | (page & 0x03FFFFFF). The gap is the LOD
+// distance the fallback papered over: how many levels coarser the resident ancestor is than
+// the cluster the cut wanted — the severity the host merge sorts by (the reference shape is
+// a threshold-over-projected-edge ratio; our analog is the level gap because pages are
+// quantized levels). Two clusters missing the same page both get a slot; the merge keeps
+// the worst gap and collapses them. The reservation mirrors the rejected-list pattern:
+// reserve first, then re-check, so a lost race can never write past the buffer end. A gap
+// of 63 means no fallback record at all — the most severe miss.
+void request_page(uint page, uint gap) {
+    if ((params.material.w & 2u) == 0u) {
+        return;
+    }
+    const uint slot = atomicAdd(request_count, 1u);
+    if (slot < STRATA_MAX_PAGE_REQUESTS) {
+        page_requests.requests[slot] = (min(gap, 63u) << 26u) | (page & 0x03FFFFFFu);
+    }
+}
+
+// Conservative unmapped fallback: an ancestor page that is resident. Returns
+// false only when the chain has no resident page (should not happen while the
+// root pages are pinned).
+bool resolve_draw_cluster(uint cluster_index, out uint draw_index, out Cluster draw_cluster) {
+    draw_index = cluster_index;
+    if (params.pages.x != 0u) {
+        if (cluster_index >= params.material.y) {
+            return false;
+        }
+        uint page = clusters[cluster_index].page;
+        if (page >= params.pages.y) {
+            return false;
+        }
+        if (page_table.page_slots[page] == 0u) {
+            // Severity first: the fallback record is read here for its level (the final
+            // draw read consumes it again), so the gap costs one extra cluster-table load
+            // for the own level. A cluster with no usable fallback record at all is the
+            // worst miss and takes the max gap.
+            const uint fallback = fallback_map.fallback_cluster[cluster_index];
+            uint gap = 63u;
+            if (fallback != 0xFFFFFFFFu && read_draw_cluster(fallback, draw_cluster)) {
+                draw_index = fallback;
+                const uint own_level = clusters[cluster_index].level;
+                gap = own_level > draw_cluster.level ? own_level - draw_cluster.level : 0u;
+            } else {
+                draw_index = fallback;
+            }
+            request_page(page, gap);
+            if (draw_index == 0xFFFFFFFFu) {
+                return false;
+            }
+        }
+    }
+    return read_draw_cluster(draw_index, draw_cluster);
+}
+
+bool mark_first_draw(uint index) {
+    if (params.pages.x == 0u) {
+        return true;
+    }
+    uint word = index >> 5u;
+    uint bit = 1u << (index & 31u);
+    return (atomicOr(drawn_clusters.drawn[word], bit) & bit) == 0u;
+}
+
+void append_draw(Cluster cluster, uint cluster_index, uint instance_index) {
+    // Reserve without letting the counter run past the argument buffer. A plain
+    // atomicAdd followed by an early-out leaves draw_count above capacity, and the
+    // caller reads that count to size the indirect draw.
+    uint capacity = params.material.z;
+    uint slot;
+    for (;;) {
+        slot = atomicAdd(draw_count, 0u);
+        if (slot >= capacity) {
+            return;
+        }
+        if (atomicCompSwap(draw_count, slot, slot + 1u) == slot) {
+            break;
+        }
+    }
+    visible[slot] = cluster_index;
+    uint base = slot * 5u;
+    args[base + 0] = cluster.index_count;
+    args[base + 1] = 1u;
+    args[base + 2] = cluster.first_index;
+    args[base + 3] = 0u;
+    if (params.range.w == 0u) {
+        // Pre-C.3b record: firstInstance carries the cluster index, nothing else is written.
+        args[base + 4] = cluster_index;
+    } else {
+        // The slot is the draw's firstInstance; slots[slot] is what the vertex stage resolves.
+        args[base + 4] = slot;
+        slot_table.slot[slot] = uvec2(cluster_index, instance_index);
+    }
+}
+
+float projected_error_px(Cluster cluster, vec3 world_center, float scale, float radius) {
+    vec3 eye = params.eye_near.xyz;
+    vec3 forward = normalize(params.forward_tan.xyz);
+    float near_plane = params.eye_near.w;
+    float depth = max(dot(world_center - eye, forward), 0.0);
+    float denominator = max(depth - radius, max(near_plane * 0.5, 1.0e-4));
+    float pixels_per_unit = params.view_params.x / (2.0 * max(params.forward_tan.w, 1.0e-4));
+    return cluster.error * scale * pixels_per_unit / denominator;
+}
+
+// Repair mode: the frozen rejected list is the whole input. The cut and frustum test already
+// passed when the entry was written, so only the current-frame HZB decides.
+void repair_entry() {
+    uint entry = gl_GlobalInvocationID.x;
+    uint rejected_total = atomicAdd(rejected_count, 0u);
+    if (entry >= rejected_total) {
+        return;
+    }
+    const uvec2 pair = rejected[entry];
+    const uint cluster_index = pair.x;
+    // The pair names the instance the main cut used, so the repair pass re-tests the same transform
+    // instead of guessing. A single-instance culler always writes 0 here.
+    const uint instance_index = pair.y;
+    if (cluster_index >= params.material.y) {
+        return;
+    }
+    if (instance_index >= max(params.range.w, 1u)) {
+        return;
+    }
+    const mat4 model =
+        params.range.w == 0u ? params.model : instance_models.model[instance_index];
+    Cluster cluster;
+    if (!read_draw_cluster(cluster_index, cluster)) {
+        return;
+    }
+    if (cluster.material_index != params.material.x) {
+        return;
+    }
+    if (cluster_occluded(vec3(cluster.bounds_min_x, cluster.bounds_min_y, cluster.bounds_min_z),
+                         vec3(cluster.bounds_max_x, cluster.bounds_max_y, cluster.bounds_max_z),
+                         model)) {
+        return;
+    }
+    if (!mark_first_draw(cluster_index)) {
+        return;
+    }
+    append_draw(cluster, cluster_index, instance_index);
+}
+
+// One cluster of one instance. Extracted from main so an early-out only ends this pair, not the
+// remaining instances: every `return` here is a per-pair decision.
+void cut_one(uint cluster_index, mat4 model, uint instance, Cluster cluster) {
+    const bool instanced = params.range.w != 0u;
+    float scale = max(max(length(model[0].xyz), length(model[1].xyz)), length(model[2].xyz));
+    vec3 local_center = vec3(cluster.center_x, cluster.center_y, cluster.center_z);
+    vec3 world_center = (model * vec4(local_center, 1.0)).xyz;
+    // Skinned items are culled with their bind-pose bounds, which a pose can leave behind: an arm
+    // that swings out subtends more than the rest pose says. bounds_expand widens the tested sphere
+    // and box by that factor so an animated cluster is not cut while it is still on screen. It is
+    // 1.0 for a static item, which leaves every test exactly as it was.
+    const float expand = uintBitsToFloat(params.range.z);
+    float radius = cluster.radius * scale;
+    // Only the visibility tests widen. The LOD error below uses the true radius, so expanding the
+    // tests for an animated item cannot change which level the cut selects.
+    if (!sphere_visible(world_center, radius * expand)) {
+        return;
+    }
+
+    float error_px = projected_error_px(cluster, world_center, scale, radius);
+    float parent_error_px = 1.0e30;
+    if (cluster.parent != kNoParent) {
+        Cluster parent = clusters[cluster.parent];
+        vec3 parent_center =
+            (model * vec4(parent.center_x, parent.center_y, parent.center_z, 1.0)).xyz;
+        parent_error_px = projected_error_px(parent, parent_center, scale, parent.radius * scale);
+    }
+
+    bool leaf = cluster.child_count == 0;
+    bool selected = (leaf || error_px <= params.view_params.y) &&
+                    (cluster.parent == kNoParent || parent_error_px > params.view_params.y);
+    if (!selected) {
+        return;
+    }
+    // Resolve page residency before the occlusion test: a missing page draws
+    // its nearest resident ancestor, and the HZB must test the record that will
+    // actually be submitted (otherwise a coarse fallback could be rejected
+    // against the bounds of a finer cluster).
+    uint draw_index = cluster_index;
+    Cluster draw_cluster;
+    if (!resolve_draw_cluster(cluster_index, draw_index, draw_cluster)) {
+        return;
+    }
+    if (draw_cluster.material_index != params.material.x) {
+        return;
+    }
+    {
+        // Widen the box around its own centre so the occlusion test sees the same slack the sphere
+        // test does. expand == 1.0 leaves the box untouched.
+        vec3 local_min = vec3(draw_cluster.bounds_min_x, draw_cluster.bounds_min_y,
+                              draw_cluster.bounds_min_z);
+        vec3 local_max = vec3(draw_cluster.bounds_max_x, draw_cluster.bounds_max_y,
+                              draw_cluster.bounds_max_z);
+        if (expand != 1.0) {
+            vec3 mid = (local_min + local_max) * 0.5;
+            vec3 half_extent = (local_max - local_min) * 0.5 * expand;
+            local_min = mid - half_extent;
+            local_max = mid + half_extent;
+        }
+        if (cluster_occluded(local_min, local_max, model)) {
+            // The rejected list is sized by the same argument budget. Reserve a slot
+            // without letting the counter run past it.
+            for (;;) {
+                uint slot = atomicAdd(rejected_count, 0u);
+                if (slot >= params.material.z) {
+                    return;
+                }
+                if (atomicCompSwap(rejected_count, slot, slot + 1u) == slot) {
+                    rejected[slot] = uvec2(draw_index, instance);
+                    return;
+                }
+            }
+        }
+    }
+    if (!instanced && !mark_first_draw(draw_index)) {
+        return;
+    }
+    append_draw(draw_cluster, draw_index, instance);
+}
+
+void main() {
+    if (pc.mode.x == 1u) {
+        repair_entry();
+        return;
+    }
+    // A per-material run makes the dispatch cover only this item's clusters; an empty run keeps the
+    // whole-table walk so a table without ranges behaves exactly as before.
+    uint first = params.range.y != 0u ? params.range.x : 0u;
+    uint count = params.range.y != 0u ? params.range.y : params.material.y;
+    uint cluster_index = first + gl_GlobalInvocationID.x;
+    if (gl_GlobalInvocationID.x >= count || cluster_index >= params.material.y) {
+        return;
+    }
+    Cluster cluster = clusters[cluster_index];
+    if (cluster.material_index != params.material.x) {
+        return;
+    }
+
+    // params.range.w is the instance count (lane C.3b). Zero reproduces the pre-C.3b dispatch: one
+    // pass over params.model, no slot table, firstInstance = cluster index.
+    uint instances = params.range.w;
+    uint instance_total = instances == 0u ? 1u : instances;
+    for (uint instance = 0u; instance < instance_total; ++instance) {
+        mat4 model = instances == 0u ? params.model : instance_models.model[instance];
+        cut_one(cluster_index, model, instance, cluster);
+    }
+}

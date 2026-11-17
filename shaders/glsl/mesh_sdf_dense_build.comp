@@ -1,0 +1,223 @@
+#version 450
+
+// GPU dense mesh-SDF volume build for the opt-in EmberPass producer path.
+//
+// One invocation owns one voxel of the dims[0] x dims[1] x dims[2] grid and writes
+// the exact signed distance the CPU oracle stores: the nearest point-triangle
+// distance over every non-degenerate triangle, negated when the voxel centre is
+// inside the mesh. The inside test is the same solid-angle (winding) rule the CPU
+// builder uses, and the value is the same unclamped magnitude the CPU builder
+// stores: a voxel farther than max_distance keeps the max_distance seed, and a
+// closer one keeps its measured distance.
+//
+// The distance kernel and the winding rule are the same two this repo's narrow-band
+// build uses (shaders/glsl/mesh_sdf_narrow_build.comp), read as the read-only
+// contract of whale::ember::build_mesh_sdf in engine/ember/src/MeshSdf.cpp. No the reference
+// code is included and no resources/ file is read.
+//
+// Scope: this is the dense volume producer. It writes one f32 per voxel; the
+// conservative error field stays a host-side derivation of that data, and the
+// grid (bounds, dims, voxel size, sentinel) is derived on the host by
+// ember::derive_mesh_sdf_volume_grid so the CPU and device producers cannot
+// disagree about it.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// One f32 per dense voxel, indexed (z * dims.y + y) * dims.x + x, exactly the
+// order build_mesh_sdf() writes.
+layout(set = 0, binding = 0, std430) writeonly buffer Out {
+    float values[];
+} out_voxels;
+
+layout(set = 0, binding = 1, std430) readonly buffer Positions {
+    vec4 values[];
+} in_positions;
+
+layout(set = 0, binding = 2, std430) readonly buffer Indices {
+    uint values[];
+} in_indices;
+
+// x = bounds_min, y = bounds_max, z = voxel_size.xyz + max_distance.w,
+// w = dims.xyz + triangle_count.w
+layout(set = 0, binding = 3, std430) readonly buffer Grid {
+    vec4 values[];
+} in_grid;
+
+// mode 0 = build the whole grid, one invocation per voxel (flat index).
+// mode 1 = update a dirty sub-box: dirty_min/dirty_max (words 8..11 / 12..15,
+// inclusive voxel coordinates) bound the box and extent_mode.x is its word count, so the
+// invocation id is relative to the box and the payload lands at its absolute grid
+// index. Both modes evaluate the identical per-voxel math in write_voxel().
+// This is the GPU dirty-volume update path: a source that moved or deformed
+// revises only the voxels it can reach instead of re-voxelising dims^3.
+layout(push_constant) uniform Push {
+    uvec4 extent_mode;  // x voxel_count (mode 0) or dirty word count (mode 1), y mode
+    uvec4 grid;         // x/y/z dims, w reserved
+    uvec4 dirty_min;    // inclusive dirty box minimum
+    uvec4 dirty_max;    // inclusive dirty box maximum
+} pc;
+
+// Whale's inside threshold: |winding| above this is inside.
+const float kDenseInsideThreshold = 6.28318530717958647692;
+
+// Standard exact point-triangle distance (Ericson, Real-Time Collision
+// Detection), re-derived for GLSL: barycentric projection onto the triangle
+// plane, clamped to the triangle, then the distance to that clamped point.
+float point_triangle_distance(vec3 p, vec3 a, vec3 b, vec3 c) {
+    const vec3 ab = b - a;
+    const vec3 ac = c - a;
+    const vec3 ap = p - a;
+    const float d1 = dot(ab, ap);
+    const float d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) {
+        return length(ap);
+    }
+
+    const vec3 bp = p - b;
+    const float d3 = dot(ab, bp);
+    const float d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) {
+        return length(bp);
+    }
+
+    const float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        const float v = d1 / (d1 - d3);
+        return length(a + ab * v - p);
+    }
+
+    const vec3 cp = p - c;
+    const float d5 = dot(ab, cp);
+    const float d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) {
+        return length(cp);
+    }
+
+    const float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        const float w = d2 / (d2 - d6);
+        return length(a + ac * w - p);
+    }
+
+    const float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return length(b + (c - b) * w - p);
+    }
+
+    const float denom = 1.0 / (va + vb + vc);
+    const float v = vb * denom;
+    const float w = vc * denom;
+    return length(a + ab * v + ac * w - p);
+}
+
+// Signed solid angle of the triangle seen from `point`, in steradians. The sum
+// over a closed, outward-oriented mesh is +/-4*pi inside and ~0 outside. Whale
+// accumulates in f64 on the CPU for deterministic bytes; this pass uses f32
+// because the software RHI device has no float64 support. The inside test is a
+// threshold of 2*pi against a ~4*pi (inside) or ~0 (outside) sum, so the float
+// rounding over a dozen triangles (relative error ~1e-6) cannot flip it.
+float triangle_solid_angle(vec3 point, vec3 a, vec3 b, vec3 c) {
+    const vec3 pa = a - point;
+    const vec3 pb = b - point;
+    const vec3 pc = c - point;
+    const float la = length(pa);
+    const float lb = length(pb);
+    const float lc = length(pc);
+    const float numerator = dot(cross(pa, pb), pc);
+    const float denominator =
+        la * lb * lc + dot(pa, pb) * lc + dot(pb, pc) * la + dot(pc, pa) * lb;
+    return 2.0 * atan(numerator, denominator);
+}
+
+void write_voxel(uvec3 voxel) {
+    if (voxel.x >= pc.grid.x || voxel.y >= pc.grid.y || voxel.z >= pc.grid.z) {
+        return;
+    }
+    const uint out_index = (voxel.z * pc.grid.y + voxel.y) * pc.grid.x + voxel.x;
+
+    const vec4 bounds_min = in_grid.values[0];
+    const vec4 bounds_max = in_grid.values[1];
+    const vec4 voxel_max = in_grid.values[2];
+    const vec4 dims_tris = in_grid.values[3];
+    const uvec3 dims = uvec3(dims_tris.xyz);
+    const uint triangles = uint(dims_tris.w);
+    const vec3 voxel_size = voxel_max.xyz;
+    const float max_distance = voxel_max.w;
+
+    if (dims.x == 0u || dims.y == 0u || dims.z == 0u || triangles == 0u) {
+        out_voxels.values[out_index] = max_distance;
+        return;
+    }
+
+    const uint x = voxel.x;
+    const uint y = voxel.y;
+    const uint z = voxel.z;
+
+    const vec3 centre = vec3(bounds_min.x + (float(x) + 0.5) * voxel_size.x,
+                             bounds_min.y + (float(y) + 0.5) * voxel_size.y,
+                             bounds_min.z + (float(z) + 0.5) * voxel_size.z);
+ // bounds_max is read so the grid words are consumed in the order the host writes
+ // them; only bounds_min, the voxel size and the sentinel are used.
+    if (bounds_max.x == bounds_min.x && bounds_max.y == bounds_min.y &&
+        bounds_max.z == bounds_min.z) {
+        out_voxels.values[out_index] = max_distance;
+        return;
+    }
+
+    float nearest = max_distance;
+    float winding = 0.0;
+    const uint vertex_count = uint(in_positions.values.length());
+    for (uint triangle = 0u; triangle < triangles; ++triangle) {
+        const uint i0 = in_indices.values[triangle * 3u + 0u];
+        const uint i1 = in_indices.values[triangle * 3u + 1u];
+        const uint i2 = in_indices.values[triangle * 3u + 2u];
+        if (i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count) {
+            continue;
+        }
+        const vec3 a = in_positions.values[i0].xyz;
+        const vec3 b = in_positions.values[i1].xyz;
+        const vec3 c = in_positions.values[i2].xyz;
+        const vec3 cross_product = cross(b - a, c - a);
+        if (dot(cross_product, cross_product) <= 1.0e-16) {
+            continue; // Degenerate triangle: no area, no distance or winding contribution.
+        }
+        const float candidate = point_triangle_distance(centre, a, b, c);
+        if (candidate < nearest) {
+            nearest = candidate;
+        }
+        winding += triangle_solid_angle(centre, a, b, c);
+    }
+
+    const bool inside = abs(winding) > kDenseInsideThreshold;
+    float value = inside ? -nearest : nearest;
+    out_voxels.values[out_index] = value;
+}
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    if (pc.extent_mode.y == 1u) {
+ // Dirty-box update: the invocation id is relative to the dirty box and is
+ // mapped back onto the absolute grid index before the shared payload math.
+        if (index >= pc.extent_mode.x) {
+            return;
+        }
+        const uvec3 dirty_dims = pc.dirty_max.xyz - pc.dirty_min.xyz + uvec3(1u);
+        if (dirty_dims.x == 0u || dirty_dims.y == 0u || dirty_dims.z == 0u) {
+            return;
+        }
+        const uvec3 offset = uvec3(index % dirty_dims.x,
+                                  (index / dirty_dims.x) % dirty_dims.y,
+                                  index / (dirty_dims.x * dirty_dims.y));
+        if (offset.x >= dirty_dims.x || offset.y >= dirty_dims.y || offset.z >= dirty_dims.z) {
+            return;
+        }
+        write_voxel(pc.dirty_min.xyz + offset);
+        return;
+    }
+    if (pc.extent_mode.y != 0u || index >= pc.extent_mode.x) {
+        return;
+    }
+    write_voxel(uvec3(index % pc.grid.x, (index / pc.grid.x) % pc.grid.y,
+                      index / (pc.grid.x * pc.grid.y)));
+}

@@ -1,0 +1,299 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "WHALE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "windows-x64",
+      "displayName": "Windows x86_64 (clang)",
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++"
+      }
+    },
+    {
+      "name": "windows-x64-release",
+      "displayName": "Windows x86_64 Release (clang, -O3, NDEBUG)",
+      "inherits": "windows-x64",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "WHALE_ENABLE_LTO": "OFF"
+      }
+    },
+    {
+      "name": "windows-x64-fast",
+      "displayName": "Windows x86_64 build-speed lane (shared ccache, subset tests)",
+      "description": "Inner-loop lane: separate build dir, worktree-independent test paths. Configure with -DWHALE_TEST_SUBSET=... to build only selected test files..",
+      "inherits": "windows-x64",
+      "binaryDir": "${sourceDir}/build/windows-x64-fast",
+      "cacheVariables": {
+        "WHALE_SHARED_PATHS": "ON",
+        "WHALE_TEST_PCH": "OFF"
+      }
+    },
+    {
+      "name": "windows-asan",
+      "displayName": "Windows x86_64 ASan (clang, opt-in)",
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "WHALE_SANITIZE": "ON",
+        "WHALE_BUILD_GRAPHICS": "OFF",
+        "WHALE_BUILD_SAMPLES": "OFF",
+        "WHALE_BUILD_SCRIPTING": "OFF"
+      }
+    },
+    {
+      "name": "headless",
+      "displayName": "Headless tools and tests (no graphics)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "WHALE_BUILD_GRAPHICS": "OFF",
+        "WHALE_BUILD_SAMPLES": "OFF",
+        "WHALE_BUILD_SCRIPTING": "OFF"
+      }
+    },
+    {
+      "name": "windows-arm64",
+      "displayName": "Windows ARM64 (clang cross)",
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_CXX_FLAGS": "-target aarch64-pc-windows-msvc"
+      }
+    },
+    {
+      "name": "linux-x64",
+      "displayName": "Linux x86_64",
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++"
+      }
+    },
+    {
+      "name": "linux-asan",
+      "displayName": "Linux x86_64 ASan+UBSan (opt-in)",
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "WHALE_SANITIZE": "ON",
+        "WHALE_BUILD_GRAPHICS": "OFF",
+        "WHALE_BUILD_SAMPLES": "OFF",
+        "WHALE_BUILD_SCRIPTING": "OFF"
+      }
+    },
+    {
+      "name": "linux-tsan",
+      "displayName": "Linux x86_64 TSan (best effort, opt-in)",
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "WHALE_SANITIZE_THREAD": "ON",
+        "WHALE_BUILD_GRAPHICS": "OFF",
+        "WHALE_BUILD_SAMPLES": "OFF",
+        "WHALE_BUILD_SCRIPTING": "OFF"
+      }
+    },
+    {
+      "name": "linux-arm64",
+      "displayName": "Linux ARM64",
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++"
+      }
+    },
+    {
+      "name": "macos-universal",
+      "displayName": "macOS universal (arm64 + x86_64)",
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_OSX_ARCHITECTURES": "arm64;x86_64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "13.0"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-x64",
+      "configurePreset": "windows-x64"
+    },
+    {
+      "name": "windows-x64-release",
+      "configurePreset": "windows-x64-release"
+    },
+    {
+      "name": "windows-x64-fast",
+      "configurePreset": "windows-x64-fast"
+    },
+    {
+      "name": "windows-asan",
+      "configurePreset": "windows-asan"
+    },
+    {
+      "name": "headless",
+      "configurePreset": "headless"
+    },
+    {
+      "name": "windows-arm64",
+      "configurePreset": "windows-arm64"
+    },
+    {
+      "name": "linux-x64",
+      "configurePreset": "linux-x64"
+    },
+    {
+      "name": "linux-asan",
+      "configurePreset": "linux-asan"
+    },
+    {
+      "name": "linux-tsan",
+      "configurePreset": "linux-tsan"
+    },
+    {
+      "name": "linux-arm64",
+      "configurePreset": "linux-arm64"
+    },
+    {
+      "name": "macos-universal",
+      "configurePreset": "macos-universal"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-x64",
+      "configurePreset": "windows-x64",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-x64-release",
+      "configurePreset": "windows-x64-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-x64-fast",
+      "configurePreset": "windows-x64-fast",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-asan",
+      "configurePreset": "windows-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "headless",
+      "configurePreset": "headless",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-arm64",
+      "configurePreset": "windows-arm64",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-x64",
+      "configurePreset": "linux-x64",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-asan",
+      "configurePreset": "linux-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-tsan",
+      "configurePreset": "linux-tsan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-arm64",
+      "configurePreset": "linux-arm64",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "macos-universal",
+      "configurePreset": "macos-universal",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}
+

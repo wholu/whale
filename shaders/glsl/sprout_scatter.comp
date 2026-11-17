@@ -1,0 +1,302 @@
+#version 450
+
+// Sprout scatter: place jittered grid points over a height field, gate them with
+// a density field, and compact the accepted points into instance transforms.
+//
+// Three passes share this file and are selected by `push.mode`:
+//   0 count   one invocation per grid slot; writes a 0/1 slot flag and one
+//             accepted-count per 64-slot group (shared-memory reduction, no atomics)
+//   1 prefix  one invocation; exclusive prefix sum over the group counts and the
+//             final accepted count
+//   2 place   one invocation per grid slot; recomputes the accepted slot and
+//             writes it at (group offset + in-group rank) when the rank is below
+//             the instance cap
+//
+// Determinism: every slot seeds the reference stream tuple from
+// (base seed, node id, stream 1, grid x, grid z, element tag) using a pair of
+// 32-bit words for the 64-bit mix. The CPU reference in
+// engine/renderer/src/GpuSprout.cpp implements the identical arithmetic, so a
+// seed produces the same slots on both paths and no atomics are needed.
+
+layout(local_size_x = 64) in;
+
+struct SproutPoint {
+    vec4 position; // xyz world position, w density
+    vec4 rotation; // unit quaternion xyzw
+    vec4 scale;    // xyz scale, w reserved
+    uvec4 meta;    // stable slot index, point seed, flags, reserved
+};
+
+layout(std430, binding = 0) readonly buffer HeightField { float heights[]; };
+layout(std430, binding = 1) readonly buffer DensityField { float density_map[]; };
+layout(std430, binding = 2) buffer SlotFlags { uint slot_flags[]; };
+layout(std430, binding = 3) buffer GroupCounts { uint group_counts[]; };
+layout(std430, binding = 4) buffer GroupOffsets { uint group_offsets[]; };
+layout(std430, binding = 5) writeonly buffer Points { SproutPoint points[]; };
+layout(std430, binding = 6) writeonly buffer Counts { uint counts[]; };
+
+layout(push_constant) uniform SproutPush {
+    uvec2 base_seed;   // 0
+    uint node_id;      // 8
+    uint mode;         // 12
+    vec4 domain_min;   // 16: xyz domain minimum, w spacing
+    vec4 domain_max;   // 32: xyz domain maximum, w jitter
+    vec4 field_min;    // 48: x field minimum, y field minimum z, w placement density
+    uvec4 field_dims;  // 64: width, height, density-map flag, flags
+    vec4 field_max;    // 80: x field maximum, y field maximum z
+    uvec4 grid;        // 96: ix0 (signed bit pattern), iz0, columns, rows
+    uvec4 counts;      // 112: slot count, group count, instance cap, reserved
+} push;
+
+shared uint shared_flags[64];
+
+// --- 64-bit arithmetic on two 32-bit words -------------------------------
+
+const uvec2 kMixA = uvec2(0xC7D90821u, 0xB6E1F3A5u);
+const uvec2 kMixB = uvec2(0xF0A2B486u, 0x91C3D5E7u);
+const uvec2 kMixC = uvec2(0xC9D20486u, 0xE7F1A3B5u);
+
+uint mul_high(uint a, uint b) {
+    uint a0 = a & 0xFFFFu;
+    uint a1 = a >> 16u;
+    uint b0 = b & 0xFFFFu;
+    uint b1 = b >> 16u;
+    uint p0 = a0 * b0;
+    uint p1 = a0 * b1;
+    uint p2 = a1 * b0;
+    uint p3 = a1 * b1;
+    uint middle = (p0 >> 16u) + (p1 & 0xFFFFu) + (p2 & 0xFFFFu);
+    return p3 + (p1 >> 16u) + (p2 >> 16u) + (middle >> 16u);
+}
+
+uvec2 xor64(uvec2 a, uvec2 b) { return uvec2(a.x ^ b.x, a.y ^ b.y); }
+
+uvec2 shr64(uvec2 value, uint bits) {
+    return uvec2((value.x >> bits) | (value.y << (32u - bits)), value.y >> bits);
+}
+
+uvec2 shl64(uvec2 value, uint bits) {
+    return uvec2(value.x << bits, (value.y << bits) | (value.x >> (32u - bits)));
+}
+
+// Low 64 bits of a 64x64 multiply.
+uvec2 mul64(uvec2 value, uvec2 constant) {
+    uint low = value.x * constant.x;
+    uint high = mul_high(value.x, constant.x) + value.x * constant.y + value.y * constant.x;
+    return uvec2(low, high);
+}
+
+uvec2 mix64(uvec2 value) {
+    value = xor64(value, shr64(value, 30u));
+    value = mul64(value, kMixA);
+    value = xor64(value, shr64(value, 27u));
+    value = mul64(value, kMixB);
+    value = xor64(value, shr64(value, 31u));
+    return value;
+}
+
+uvec2 combine_seed(uvec2 base, uvec2 a, uvec2 b, uvec2 c) {
+    uvec2 state = mix64(xor64(base, kMixC));
+    state = mix64(xor64(state, mul64(a, kMixA)));
+    state = mix64(xor64(state, mul64(b, kMixB)));
+    state = mix64(xor64(state, mul64(c, kMixC)));
+    return (state.x == 0u && state.y == 0u) ? kMixA : state;
+}
+
+uvec2 stream_seed(uvec2 base, uint node, uint stream, ivec2 cell, uvec2 element) {
+    uvec2 a = uvec2(stream, node);
+    uvec2 cell_pair = uvec2(uint(cell.y), uint(cell.x));
+    return combine_seed(base, a, cell_pair, element);
+}
+
+uint next_state_u32(inout uvec2 state) {
+    state = xor64(state, shr64(state, 12u));
+    state = xor64(state, shl64(state, 25u));
+    state = xor64(state, shr64(state, 27u));
+    return mul64(state, kMixC).y;
+}
+
+float next_f32(inout uvec2 state) {
+    return float(next_state_u32(state) >> 8u) * (1.0 / 16777216.0);
+}
+
+// --- height field ---------------------------------------------------------
+
+vec2 field_texel(vec2 xz) {
+    vec2 span = push.field_max.xy - push.field_min.xy;
+    vec2 t = (xz - push.field_min.xy) / span;
+    vec2 dimensions = vec2(float(push.field_dims.x - 1u), float(push.field_dims.y - 1u));
+    return clamp(t, vec2(0.0), vec2(1.0)) * dimensions;
+}
+
+float sample_height(vec2 xz) {
+    if (push.field_dims.x < 2u || push.field_dims.y < 2u) {
+        return 0.0;
+    }
+    vec2 texel = field_texel(xz);
+    ivec2 base = ivec2(floor(texel));
+    ivec2 limit = ivec2(int(push.field_dims.x) - 1, int(push.field_dims.y) - 1);
+    ivec2 next = min(base + ivec2(1), limit);
+    vec2 fraction = texel - vec2(base);
+    uint width = push.field_dims.x;
+    float h00 = heights[base.y * width + base.x];
+    float h10 = heights[base.y * width + next.x];
+    float h01 = heights[next.y * width + base.x];
+    float h11 = heights[next.y * width + next.x];
+    return mix(mix(h00, h10, fraction.x), mix(h01, h11, fraction.x), fraction.y);
+}
+
+float sample_density(vec2 xz) {
+    if (push.field_dims.x < 2u || push.field_dims.y < 2u) {
+        return 1.0;
+    }
+    vec2 texel = field_texel(xz);
+    ivec2 base = ivec2(floor(texel));
+    ivec2 limit = ivec2(int(push.field_dims.x) - 1, int(push.field_dims.y) - 1);
+    ivec2 next = min(base + ivec2(1), limit);
+    vec2 fraction = texel - vec2(base);
+    uint width = push.field_dims.x;
+    float d00 = density_map[base.y * width + base.x];
+    float d10 = density_map[base.y * width + next.x];
+    float d01 = density_map[next.y * width + base.x];
+    float d11 = density_map[next.y * width + next.x];
+    return mix(mix(d00, d10, fraction.x), mix(d01, d11, fraction.x), fraction.y);
+}
+
+vec3 field_normal(vec2 xz) {
+    const float step = 0.5;
+    float left = sample_height(xz - vec2(step, 0.0));
+    float right = sample_height(xz + vec2(step, 0.0));
+    float down = sample_height(xz - vec2(0.0, step));
+    float up = sample_height(xz + vec2(0.0, step));
+    return normalize(vec3(-(right - left) / (2.0 * step), 1.0, -(up - down) / (2.0 * step)));
+}
+
+vec4 align_up(vec3 normal) {
+    vec3 up = vec3(0.0, 1.0, 0.0);
+    float cosine = clamp(dot(up, normal), -1.0, 1.0);
+    if (cosine > 0.99999) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    if (cosine < -0.99999) {
+        return vec4(0.0, 0.0, 1.0, 0.0);
+    }
+    vec3 axis = normalize(cross(up, normal));
+    float half_angle = acos(cosine) * 0.5;
+    return vec4(axis * sin(half_angle), cos(half_angle));
+}
+
+// --- placement ------------------------------------------------------------
+
+bool scatter_slot(uint slot, out SproutPoint point) {
+    uint columns = push.grid.z;
+    uvec2 grid_index = uvec2(slot % columns, slot / columns);
+    ivec2 cell = ivec2(int(push.grid.x) + int(grid_index.x), int(push.grid.y) + int(grid_index.y));
+
+    uvec2 state = stream_seed(push.base_seed, push.node_id, 1u, cell, uvec2(0x53555246u, 0u));
+    float unit_x = next_f32(state);
+    float unit_z = next_f32(state);
+    float spacing = push.domain_min.w;
+    float jitter = push.domain_max.w;
+    float x = push.domain_min.x +
+              (float(cell.x) + 0.5 + (unit_x - 0.5) * jitter) * spacing;
+    float z = push.domain_min.z +
+              (float(cell.y) + 0.5 + (unit_z - 0.5) * jitter) * spacing;
+
+    if (x < push.domain_min.x || x > push.domain_max.x ||
+        z < push.domain_min.z || z > push.domain_max.z) {
+        return false;
+    }
+    if (x < push.field_min.x || x > push.field_max.x ||
+        z < push.field_min.y || z > push.field_max.y) {
+        return false;
+    }
+
+    float height = sample_height(vec2(x, z));
+    vec3 normal = field_normal(vec2(x, z));
+
+    float density = push.field_min.w;
+    if (push.field_dims.z != 0u) {
+        density *= sample_density(vec2(x, z));
+    }
+    density = clamp(density, 0.0, 1.0);
+    if (density < 1.0 && next_f32(state) >= density) {
+        return false;
+    }
+
+    point.position = vec4(x, height, z, 1.0);
+    point.rotation = ((push.field_dims.w & 1u) != 0u) ? align_up(normal) : vec4(0.0, 0.0, 0.0, 1.0);
+    point.scale = vec4(1.0, 1.0, 1.0, 0.0);
+    point.meta = uvec4(slot, next_state_u32(state), 0u, 0u);
+    return true;
+}
+
+void count_pass() {
+    uint slot = gl_GlobalInvocationID.x;
+    uint lane = gl_LocalInvocationIndex;
+    uint group = slot >> 6u;
+    bool accepted = false;
+    if (slot < push.counts.x) {
+        SproutPoint scratch;
+        accepted = scatter_slot(slot, scratch);
+        slot_flags[slot] = accepted ? 1u : 0u;
+    }
+    shared_flags[lane] = accepted ? 1u : 0u;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            shared_flags[lane] += shared_flags[lane + stride];
+        }
+        barrier();
+    }
+    if (lane == 0u && group < push.counts.y) {
+        group_counts[group] = shared_flags[0];
+    }
+}
+
+void prefix_pass() {
+    if (gl_GlobalInvocationID.x != 0u) {
+        return;
+    }
+    uint running = 0u;
+    for (uint group = 0u; group < push.counts.y; ++group) {
+        group_offsets[group] = running;
+        running += group_counts[group];
+    }
+    group_offsets[push.counts.y] = running;
+    counts[0] = running;
+    counts[1] = min(running, push.counts.z);
+    counts[2] = push.counts.y;
+    counts[3] = 0u;
+}
+
+void place_pass() {
+    uint slot = gl_GlobalInvocationID.x;
+    if (slot >= push.counts.x || slot_flags[slot] == 0u) {
+        return;
+    }
+    uint group = slot >> 6u;
+    uint rank = 0u;
+    uint group_start = group << 6u;
+    for (uint index = group_start; index < slot; ++index) {
+        rank += slot_flags[index];
+    }
+    uint order = group_offsets[group] + rank;
+    if (order >= push.counts.z) {
+        return;
+    }
+    SproutPoint point;
+    if (scatter_slot(slot, point)) {
+        points[order] = point;
+    }
+}
+
+void main() {
+    if (push.mode == 0u) {
+        count_pass();
+    } else if (push.mode == 1u) {
+        prefix_pass();
+    } else {
+        place_pass();
+    }
+}

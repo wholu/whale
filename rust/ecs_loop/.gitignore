@@ -1,0 +1,3 @@
+# Local Cargo build output for this standalone package.
+# (Root .gitignore only covers /target/ and tools/rs/*/target/.)
+target/

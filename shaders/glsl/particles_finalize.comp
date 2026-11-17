@@ -1,0 +1,54 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "particles_common.glsl"
+
+layout(local_size_x = WHALE_PARTICLE_WORKGROUP) in;
+
+layout(set = 0, binding = 1) readonly buffer Emitters { EmitterDesc emitters[]; };
+layout(set = 0, binding = 2) readonly buffer State { Particle state[]; };
+layout(set = 0, binding = 4) readonly buffer SortedKeys { SortPair sorted_keys[]; };
+layout(set = 0, binding = 6) buffer CountersBlock { Counters counters; };
+layout(set = 0, binding = 9) writeonly buffer SpriteList { uint sprite_list[]; };
+layout(set = 0, binding = 10) writeonly buffer MeshList { uint mesh_list[]; };
+layout(set = 0, binding = 11) writeonly buffer RibbonList { uint ribbon_list[]; };
+layout(set = 0, binding = 12) writeonly buffer LightList { uint light_list[]; };
+
+layout(push_constant) uniform Push {
+    uint alive;
+    uint light_budget;
+    uint pad0;
+    uint pad1;
+} pc;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.alive || index >= 524288u) {
+        return;
+    }
+    SortPair pair = sorted_keys[index];
+    if (pair.key == 0xFFFFFFFFu) {
+        return;
+    }
+    uint slot = pair.index;
+    Particle p = state[slot];
+    if ((p.ids.z & 1u) == 0u || p.ids.y >= WHALE_PARTICLE_MAX_EMITTERS) {
+        return;
+    }
+    uint kind = emitters[p.ids.y].render_kind;
+    if (kind == WHALE_RENDER_SPRITE) {
+        uint position = atomicAdd(counters.sprite, 1u);
+        sprite_list[position] = slot;
+    } else if (kind == WHALE_RENDER_MESH) {
+        uint position = atomicAdd(counters.mesh, 1u);
+        mesh_list[position] = slot;
+    } else if (kind == WHALE_RENDER_RIBBON) {
+        uint position = atomicAdd(counters.ribbon, 1u);
+        ribbon_list[position] = slot;
+    } else if (kind == WHALE_RENDER_LIGHT) {
+        uint position = atomicAdd(counters.light, 1u);
+        if (position < pc.light_budget) {
+            light_list[position] = slot;
+        }
+    }
+}

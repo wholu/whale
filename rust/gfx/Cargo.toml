@@ -1,0 +1,23 @@
+[package]
+name = "whale-gfx"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Deterministic, GPU-free graphics selection logic and minimal Device/Surface/Pipeline traits for whale"
+license-file = "../../LICENSE"
+publish = false
+
+# Standalone workspace on purpose: this package is intentionally NOT listed in
+# the root Cargo.toml, so `cargo test` here never builds the engine or the other
+# Rust tools, and the root workspace file stays untouched.
+[workspace]
+resolver = "3"
+
+[lib]
+name = "whale_gfx"
+path = "src/lib.rs"
+
+# Zero dependencies on purpose. Adapter/format/present-mode selection and the
+# capability matrix must run offline and without a GPU. The wgpu translator is
+# kept in `scaffold/` as uncompiled scaffolding (see DESIGN.md).
+[dependencies]

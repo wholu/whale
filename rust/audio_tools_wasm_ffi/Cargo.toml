@@ -1,0 +1,16 @@
+# Standalone workspace for task items 5-8.
+#
+# Deliberately NOT listed in the repository root Cargo.toml. The empty-ish
+# [workspace] table below makes this directory its own workspace root, which
+# detaches it from /Cargo.toml. Nothing at the repo root has to change.
+#
+# Test one package only (weak-machine friendly):
+#   cargo test --manifest-path rust/audio_tools_wasm_ffi/Cargo.toml \
+#              -p whale-dsp-core --parallel 2
+[workspace]
+resolver = "3"
+members = [
+    "crates/dsp-core",
+    "crates/asset-pack",
+    "crates/audio-ffi",
+]

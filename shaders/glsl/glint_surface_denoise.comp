@@ -1,0 +1,146 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Glint P1 radiosity denoise. The integration pass writes raw one-bounce E into the scratch
+// quarter-resolution atlas; this pass owns the visible history atlas:
+//   1. an edge-aware spatial filter with depth/normal weights, 3 x 3 on confident texels and
+//      5 x 5 while the history is young (or when --glint-denoise-debug's radius override says so),
+//   2. a bounded temporal accumulation. The retained fraction is `--glint-history`; the new-data
+//      weight is max(1 - retained, 1 / (history + 1)), so a fresh texel converges fast and a
+//      converged one leans on history without ever freezing,
+//   3. a disocclusion reset: a recaptured card, a zero-length history or a luminance jump above
+//      `history_reset` discards the history,
+//   4. NaN/Inf rejection and a [0, 64] clamp.
+// The probe pass reads the previous visible atlas, so the cache never lights itself in-frame.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "glint_surface.glsl"
+
+layout(set = 0, binding = 11, std430) readonly buffer GlintIndirectCurrent {
+    uint data[];
+} current_indirect;
+
+layout(set = 0, binding = 12, std430) buffer GlintIndirectHistory {
+    uint data[];
+} history_indirect;
+
+vec3 glint_decode_current(uint card, uint x, uint y) {
+    x = min(x, GLINT_SURFACE_INDIRECT - 1u);
+    y = min(y, GLINT_SURFACE_INDIRECT - 1u);
+    uint index = glint_indirect_index(card, x, y) * 2u;
+    vec2 rg = unpackHalf2x16(current_indirect.data[index]);
+    vec2 bf = unpackHalf2x16(current_indirect.data[index + 1u]);
+    return max(vec3(rg, bf.x), vec3(0.0));
+}
+
+float glint_luminance(vec3 value) {
+    return dot(value, vec3(0.2126, 0.7152, 0.0722));
+}
+
+bool glint_finite(vec3 value) {
+    return !any(isnan(value)) && !any(isinf(value));
+}
+
+void main() {
+    uint card = gl_WorkGroupID.z;
+    if (card >= sp.counts.x) {
+        return;
+    }
+    ivec2 texel = ivec2(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy);
+    if (texel.x >= int(GLINT_SURFACE_INDIRECT) || texel.y >= int(GLINT_SURFACE_INDIRECT)) {
+        return;
+    }
+    vec3 centre = glint_decode_current(card, uint(texel.x), uint(texel.y));
+    if (!glint_finite(centre)) {
+        return;
+    }
+    uint history_length = glint_indirect_history(card, uint(texel.x), uint(texel.y));
+    float confidence = glint_history_confidence(history_length);
+
+    vec3 centre_normal;
+    float centre_depth;
+    glint_indirect_surface(card, uint(texel.x), uint(texel.y), centre_normal, centre_depth);
+    float centre_luma = glint_luminance(centre);
+
+    uint radius_mode = (sp.counts.w >> 8u) & 3u;
+    int radius = radius_mode >= 2u ? 2 : (radius_mode == 1u ? 1 : (confidence < 0.5 ? 2 : 1));
+    float sigma = float(radius);
+    float centre_luminance = centre_luma;
+
+    vec3 spatial = vec3(0.0);
+    float spatial_weight = 0.0;
+    float luma_sum = 0.0;
+    float luma_squared = 0.0;
+    float samples = 0.0;
+    for (int oy = -radius; oy <= radius; ++oy) {
+        for (int ox = -radius; ox <= radius; ++ox) {
+            ivec2 tap = clamp(ivec2(texel) + ivec2(ox, oy), ivec2(0),
+                              ivec2(int(GLINT_SURFACE_INDIRECT) - 1));
+            vec3 value = glint_decode_current(card, uint(tap.x), uint(tap.y));
+            if (!glint_finite(value)) {
+                continue;
+            }
+            float radius_squared = float(ox * ox + oy * oy) / (2.0 * sigma * sigma);
+            float weight = exp(-radius_squared);
+
+            vec3 tap_normal;
+            float tap_depth;
+            glint_indirect_surface(card, uint(tap.x), uint(tap.y), tap_normal, tap_depth);
+            // 5 cm of card-space depth and cos^16 of the normal separate two surfaces without
+            // smearing a genuine low-frequency gradient inside one surface.
+            weight *= exp(-abs(tap_depth - centre_depth) / 0.05);
+            float normal_dot = dot(tap_normal, centre_normal);
+            weight *= normal_dot >= 0.9 ? pow(normal_dot, 16.0) : 0.0;
+
+            float value_luma = glint_luminance(value);
+            weight *= 1.0 / (1.0 + abs(value_luma - centre_luminance));
+            if (!(weight > 0.0) || !(weight == weight)) {
+                continue;
+            }
+            spatial += value * weight;
+            spatial_weight += weight;
+            luma_sum += value_luma;
+            luma_squared += value_luma * value_luma;
+            samples += 1.0;
+        }
+    }
+    vec3 filtered = spatial_weight > 1.0e-6 ? spatial / spatial_weight : centre;
+    float mean = samples > 0.0 ? luma_sum / samples : centre_luma;
+    float variance = samples > 0.0 ? max(luma_squared / samples - mean * mean, 0.0) : 0.0;
+    float deviation = sqrt(variance) * 1.5 + 0.001;
+
+    uint index = glint_indirect_index(card, uint(texel.x), uint(texel.y)) * 2u;
+    vec2 history_rg = unpackHalf2x16(history_indirect.data[index]);
+    vec2 history_bf = unpackHalf2x16(history_indirect.data[index + 1u]);
+    vec3 history = vec3(history_rg, history_bf.x);
+    bool history_valid = glint_finite(history);
+
+    float history_weight = clamp(uintBitsToFloat(sp.radiosity.z), 0.0, 0.95);
+    float history_reset = clamp(uintBitsToFloat(sp.radiosity.w), 0.0, 1.0);
+    bool reset = !history_valid || history_length == 0u || glint_card_captured(card);
+    if (!reset && history_reset > 0.0) {
+        float previous_luma = glint_luminance(history);
+        float filtered_luma = glint_luminance(filtered);
+        float largest = max(max(previous_luma, filtered_luma), 1.0e-3);
+        reset = abs(filtered_luma - previous_luma) > history_reset * largest + 0.01;
+    }
+    vec3 value;
+    uint next_length;
+    if (reset) {
+        value = filtered;
+        next_length = 1u;
+    } else {
+        history = clamp(history, filtered - deviation, filtered + deviation);
+        float alpha = clamp(max(1.0 - history_weight, 1.0 / float(history_length + 1u)), 0.02, 1.0);
+        value = mix(history, filtered, alpha);
+        next_length = min(history_length + 1u, 64u);
+    }
+    if (!glint_finite(value)) {
+        value = filtered;
+        next_length = 0u;
+    }
+    value = clamp(value, vec3(0.0), vec3(64.0));
+    history_indirect.data[index] = packHalf2x16(vec2(value.x, value.y));
+    history_indirect.data[index + 1u] = packHalf2x16(vec2(value.z, float(next_length)));
+}

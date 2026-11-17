@@ -1,0 +1,63 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// S1 GPU/CPU parity probe. Each material is evaluated twice (full coverage and a 0.35 coverage
+// mask) with a fixed view, and the composite is written as seven vec4s:
+//   diffuse.rgb + coverage, f0.rgb + roughness, emissive.rgb + metallic,
+//   clearcoat + clearcoat roughness + anisotropy + transmission,
+//   sheen + sheen roughness + sheen tint rg, sheen tint b + coat normal xyz,
+//   clearcoat_f0 + coat attenuation + coat lobe + reserved.
+// The test compares these values against evaluate_layered_material() and the CPU coat helpers.
+
+#define LAYERED_SET 0
+#define LAYERED_BINDING 0
+#include "layered.glsl"
+#include "lobe.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint material_count;
+} params;
+
+layout(set = 0, binding = 1, std430) writeonly buffer Results {
+    vec4 values[];
+} out_results;
+
+void main() {
+    uint case_index = gl_GlobalInvocationID.x;
+    if (case_index >= params.material_count * 2u) {
+        return;
+    }
+    uint variant = case_index % 2u;
+    uint id = case_index / 2u + 1u;
+    float mask = variant == 0u ? 1.0 : 0.35;
+
+    vec3 geometric_normal = vec3(0.0, 1.0, 0.0);
+    vec3 view = normalize(vec3(0.6, 0.8, 0.0));
+    LayeredStack stack = layered_compose(id, geometric_normal, view, mask);
+
+    // Mirror the deferred slab coat wiring: the composed IOR-derived F0 feeds both the view
+    // attenuation and the coat specular lobe.
+    vec3 light = normalize(vec3(-0.3, 0.85, 0.45));
+    vec3 coat_normal =
+        lobe_blended_coat_normal(stack.normal, stack.coat_normal, stack.coat_normal_blend);
+    float coat_no_v = max(dot(coat_normal, view), 1.0e-4);
+    float coat_no_l = saturate(dot(coat_normal, light));
+    float coat_f0 = saturate(stack.clearcoat_f0);
+    float coat_attenuation = F_Schlick1(coat_f0, coat_no_v) * saturate(stack.clearcoat);
+    float coat_lobe = lobe_clearcoat(coat_normal, view, light, stack.clearcoat_roughness,
+                                     coat_no_l, coat_f0, stack.clearcoat);
+
+    uint base = case_index * 7u;
+    out_results.values[base + 0u] = vec4(stack.diffuse, stack.coverage);
+    out_results.values[base + 1u] = vec4(stack.f0, stack.roughness);
+    out_results.values[base + 2u] = vec4(stack.emissive, stack.metallic);
+    out_results.values[base + 3u] =
+        vec4(stack.clearcoat, stack.clearcoat_roughness, stack.anisotropy, stack.transmission);
+    out_results.values[base + 4u] =
+        vec4(stack.sheen, stack.sheen_roughness, stack.sheen_tint.r, stack.sheen_tint.g);
+    out_results.values[base + 5u] =
+        vec4(stack.sheen_tint.b, stack.coat_normal.x, stack.coat_normal.y, stack.coat_normal.z);
+    out_results.values[base + 6u] = vec4(stack.clearcoat_f0, coat_attenuation, coat_lobe, 0.0);
+}

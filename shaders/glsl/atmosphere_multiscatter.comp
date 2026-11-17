@@ -1,0 +1,85 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Cloud-free, light-independent multiple-scattering LUT bake.
+//
+// Unlike the sun-shadow and cloud SkyAO maps, this LUT does not depend on the sun, the clouds or
+// the camera: it is a transfer function of the atmosphere itself, computed with a unit white
+// illuminance so the consumer can scale it by any light. Each texel integrates single scattering
+// over the 4*PI sphere, either with the reference's cheap two-direction approximation (straight up and
+// straight down, the default) or with 64 sphere directions (`HighQuality`).
+//
+// The output is the post-serie value the consumer expects:
+// L = InScatteredLuminance * (1 + r + r^2 + r^3 + r^4) * MultiScatteringFactor
+// where r = MultiScatAs1, mirroring SkyAtmosphere.usf:1332-1347.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// std140 layout shared with renderer::MultiScatterUniforms in
+// engine/renderer/include/whale/renderer/Sky.h (32 bytes).
+layout(set = 0, binding = 0, std140) uniform MultiScatterUniforms {
+    vec4 params; // x lut sample count, y high quality, z multi scattering factor, w unused
+    vec4 albedo; // rgb ground albedo, w unused
+} ms;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D lut_out;
+
+#include "atmosphere_multiscatter.glsl"
+
+void main() {
+    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 size = imageSize(lut_out);
+    if (texel.x >= size.x || texel.y >= size.y) {
+        return;
+    }
+
+ // SkyAtmosphere.usf:1239-1244: the x axis is the light zenith cosine in [-1, 1]; the y axis is
+ // the normalised view radius inside the atmosphere shell.
+    const float cos_light_zenith =
+        (float(texel.x) + 0.5) / float(size.x) * 2.0 - 1.0;
+    const float height_fraction = (float(texel.y) + 0.5) / float(size.y);
+    const float start_radius =
+        WHALE_ATMO_BOTTOM_RADIUS_KM +
+        height_fraction * (WHALE_ATMO_TOP_RADIUS_KM - WHALE_ATMO_BOTTOM_RADIUS_KM);
+
+    const vec3 light_direction =
+        vec3(0.0, cos_light_zenith,
+             sqrt(max(0.0, 1.0 - cos_light_zenith * cos_light_zenith)));
+    const int sample_count = int(ms.params.x + 0.5);
+    const bool high_quality = ms.params.y > 0.5;
+    const float factor = ms.params.z;
+
+    vec3 integrated_illuminance = vec3(0.0);
+    vec3 multi_scat_as_1 = vec3(0.0);
+
+    if (high_quality) {
+ // SkyAtmosphere.usf:1264-1280: one march per sphere direction, averaged over 4*PI.
+        for (uint sample_index = 0u; sample_index < WHALE_MULTISCATTER_SPHERE_SAMPLES;
+             ++sample_index) {
+            const MultiScatterTerm term = atmosphere_multiscatter_term(
+                atmosphere_multiscatter_sphere_sample(sample_index), light_direction, start_radius,
+                sample_count, ms.albedo.rgb);
+            integrated_illuminance += term.luminance;
+            multi_scat_as_1 += term.optical_depth_as_1;
+        }
+        const float inverse = 1.0 / float(WHALE_MULTISCATTER_SPHERE_SAMPLES);
+        integrated_illuminance *= WHALE_MULTISCATTER_SPHERE_SOLID_ANGLE * inverse;
+        multi_scat_as_1 *= inverse;
+    } else {
+ // SkyAtmosphere.usf:1283-1293: straight up and straight down, averaged.
+        const MultiScatterTerm up = atmosphere_multiscatter_term(
+            vec3(0.0, 1.0, 0.0), light_direction, start_radius, sample_count, ms.albedo.rgb);
+        const MultiScatterTerm down = atmosphere_multiscatter_term(
+            vec3(0.0, -1.0, 0.0), light_direction, start_radius, sample_count, ms.albedo.rgb);
+        integrated_illuminance =
+            (up.luminance + down.luminance) * (WHALE_MULTISCATTER_SPHERE_SOLID_ANGLE * 0.5);
+        multi_scat_as_1 = (up.optical_depth_as_1 + down.optical_depth_as_1) * 0.5;
+    }
+
+ // SkyAtmosphere.usf:1332-1347.
+    const vec3 in_scattered_luminance = integrated_illuminance * WHALE_MULTISCATTER_ISOTROPIC_PHASE;
+    const vec3 r = multi_scat_as_1;
+    const vec3 r2 = r * r;
+    const vec3 series = vec3(1.0) + r + r2 + (r2 * r) + (r2 * r2);
+    imageStore(lut_out, texel, vec4(in_scattered_luminance * series * factor, 1.0));
+}

@@ -1,0 +1,16 @@
+{
+  "frame": "courtyard_realistic",
+  "commit": "207cc467f155a4fbc50e57980e65ec4a047b812f",
+  "gpu": "Intel(R) UHD Graphics",
+  "driver": "32.0.101.5763 (Vulkan driver 101.5763)",
+  "driver_date": "2024-07-08",
+  "vulkan_api_version": "1.3.286",
+  "platform": "windows-x64, clang, Debug",
+  "resolution": "1280x720",
+  "frame_count": 60,
+  "auto_exposure": false,
+  "exposure": "sun-calibrated EV100 -0.015, using EV100 -0.015, manual exposure 1.0104",
+  "command": "whale_pbr --deterministic --no-auto-exposure --courtyard --style realistic --frames 60 --dump-frame tests/golden/visual/courtyard_realistic.png",
+  "captured_utc": "2026-11-02T18:38:58Z",
+  "sha256": "4f234c86d528764c5061c64b46c7a4e85543f7452b0251738ca3c3471d0774a4"
+}

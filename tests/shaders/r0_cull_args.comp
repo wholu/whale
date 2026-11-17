@@ -1,0 +1,28 @@
+#version 450
+
+// Stand-in for a GPU culling pass: writes a draw argument record and the draw count.
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) buffer Arguments {
+    // VkDrawIndirectCommand: vertexCount, instanceCount, firstVertex, firstInstance.
+    uint command[4];
+} arguments;
+
+layout(std430, binding = 1) buffer Counter {
+    uint count;
+} counter;
+
+layout(push_constant) uniform PushConstants {
+    uint visible_count;
+} pc;
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0) {
+        return;
+    }
+    arguments.command[0] = 3;
+    arguments.command[1] = 1;
+    arguments.command[2] = 0;
+    arguments.command[3] = 0;
+    counter.count = pc.visible_count;
+}

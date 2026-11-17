@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Whale.Gameplay is the persistent managed bootstrap for M17.3.
+
+    It is loaded once into the default AssemblyLoadContext through hostfxr and
+    hands the native runtime a table of [UnmanagedCallersOnly] callbacks. User
+    script assemblies are loaded by this bootstrap into collectible
+    AssemblyLoadContexts, one generation at a time.
+
+    The generated mirrors (Math.g.cs, Components.g.cs) and NativeAbi.g.cs come
+    from the build tree via -p:WhaleGeneratedDir=...; nothing generated is checked
+    in.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Whale.Gameplay</AssemblyName>
+    <RootNamespace>Whale.Gameplay</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateRuntimeConfigurationFiles>true</GenerateRuntimeConfigurationFiles>
+    <GenerateDependencyFile>true</GenerateDependencyFile>
+    <Deterministic>true</Deterministic>
+    <DebugType>portable</DebugType>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <TieredCompilation>true</TieredCompilation>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <Compile Include="$(WhaleGeneratedDir)/*.cs" Condition="'$(WhaleGeneratedDir)' != ''" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,103 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "particles_common.glsl"
+
+layout(local_size_x = WHALE_PARTICLE_WORKGROUP) in;
+
+layout(set = 0, binding = 0) uniform FrameUniformsBlock { FrameUniforms frame; };
+layout(set = 0, binding = 1) readonly buffer Emitters { EmitterDesc emitters[]; };
+layout(set = 0, binding = 2) writeonly buffer StateA { Particle state_a[]; };
+layout(set = 0, binding = 3) writeonly buffer StateB { Particle state_b[]; };
+layout(set = 0, binding = 6) buffer CountersBlock { Counters counters; };
+
+layout(push_constant) uniform Push {
+    uint dst;
+    uint batch_count;
+    uint base[8];
+    uint count[8];
+    uint emitter[8];
+    float dt;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = 0u;
+    for (uint i = 0u; i < pc.batch_count; ++i) {
+        total += pc.count[i];
+    }
+    if (gid >= total) {
+        return;
+    }
+
+    uint batch = 0u;
+    uint local = gid;
+    for (uint i = 0u; i < pc.batch_count; ++i) {
+        if (local < pc.count[i]) {
+            batch = i;
+            break;
+        }
+        local -= pc.count[i];
+    }
+
+    uint emitter_index = pc.emitter[batch];
+    if (emitter_index >= WHALE_PARTICLE_MAX_EMITTERS) {
+        atomicAdd(counters.dropped, 1u);
+        return;
+    }
+    EmitterDesc desc = emitters[emitter_index];
+    uint serial = pc.base[batch] + local;
+
+    uint state = whale_rng_seed(desc.seed_lo, desc.seed_hi, serial);
+
+    float lifetime = max(1.0e-4, whale_rng_range(state, desc.lifetime_min, desc.lifetime_max));
+    float size_base = whale_rng_range(state, desc.size_min, desc.size_max);
+    float rotation = radians(whale_rng_range(state, desc.rotation_min, desc.rotation_max));
+    float angular = radians(whale_rng_range(state, desc.angular_min, desc.angular_max));
+    float speed = max(0.0, whale_rng_range(state, desc.speed_min, desc.speed_max));
+    float seed01 = whale_rng_f32(state);
+
+    vec3 local_position = vec3(0.0);
+    vec3 local_direction = vec3(desc.direction_x, desc.direction_y, desc.direction_z);
+    if (desc.shape == 1u) {
+        vec3 point = whale_rng_sphere(state) * desc.radius;
+        local_position = point;
+        local_direction = whale_safe_normalize(point, local_direction);
+    } else if (desc.shape == 2u) {
+        vec3 axis = whale_safe_normalize(local_direction, vec3(0.0, 1.0, 0.0));
+        vec3 point = whale_rng_hemisphere(state, axis) * desc.radius;
+        local_position = point;
+        local_direction = whale_safe_normalize(point, axis);
+    } else if (desc.shape == 3u) {
+        local_position = whale_rng_box(state, vec3(desc.extents_x, desc.extents_y, desc.extents_z));
+    } else if (desc.shape == 4u) {
+        local_direction = whale_rng_cone(state, local_direction, radians(desc.cone_deg));
+    } else if (desc.shape == 5u) {
+        local_position = whale_rng_disc(state, local_direction, desc.radius);
+    }
+
+    vec3 direction = normalize((desc.transform * vec4(local_direction, 0.0)).xyz);
+    direction = whale_safe_normalize(direction, whale_safe_normalize(
+                                                     vec3(desc.direction_x, desc.direction_y,
+                                                          desc.direction_z),
+                                                     vec3(0.0, 1.0, 0.0)));
+    if (desc.spread_deg > 0.0) {
+        direction = whale_rng_cone(state, direction, radians(desc.spread_deg));
+    }
+    direction = whale_safe_normalize(direction, vec3(0.0, 1.0, 0.0));
+    vec3 position = (desc.transform * vec4(local_position, 1.0)).xyz;
+
+    Particle out_particle;
+    out_particle.position_age = vec4(position, 0.0);
+    out_particle.velocity_life = vec4(direction * speed, lifetime);
+    out_particle.color = vec4(desc.tint_r, desc.tint_g, desc.tint_b, desc.tint_a);
+    out_particle.params = vec4(size_base * whale_lut(desc.size_lut, 0.0), rotation, angular, seed01);
+    out_particle.ids = uvec4(serial, desc.id, 1u, floatBitsToUint(size_base));
+
+    uint slot = desc.first_slot + (serial % max(1u, desc.max_particles));
+    if (pc.dst == 0u) {
+        state_a[slot] = out_particle;
+    } else {
+        state_b[slot] = out_particle;
+    }
+}

@@ -1,0 +1,57 @@
+#version 450
+
+// Single-thread percentile resolve for the exposure histogram. Reads the 256 buckets, finds the
+// bucket where the cumulative count crosses `percentile`, interpolates inside it, writes the
+// log2 luminance to a 1x1 Rgba16Float image, then clears the buckets for the next frame.
+// Keeping the clear here avoids a third dispatch; the next frame's histogram pass is ordered
+// after this one through the frame graph and an explicit buffer barrier.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer Histogram {
+    uint bins[256];
+} histogram;
+
+layout(set = 0, binding = 1, rgba16f) uniform image2D percentile_out;
+
+layout(set = 0, binding = 2, std140) uniform PercentileParams {
+    float percentile;
+    float min_log2;
+    float max_log2;
+    float bin_count;
+} params;
+
+void main() {
+    const uint count = uint(max(params.bin_count, 1.0));
+    uint total = 0u;
+    for (uint index = 0u; index < count; ++index) {
+        total += histogram.bins[index];
+    }
+
+    float metered_log2 = params.max_log2;
+    if (total > 0u) {
+        const float target = clamp(params.percentile, 0.0, 1.0) * float(total);
+        uint cumulative = 0u;
+        bool found = false;
+        for (uint index = 0u; index < count; ++index) {
+            const uint bucket = histogram.bins[index];
+            if (bucket == 0u && !found) {
+                continue;
+            }
+            if (!found && float(cumulative + bucket) >= target) {
+                const float within = clamp((target - float(cumulative)) / float(bucket), 0.0, 1.0);
+                const float fraction = (float(index) + within) / float(count);
+                metered_log2 = mix(params.min_log2, params.max_log2, fraction);
+                found = true;
+            }
+            cumulative += bucket;
+        }
+    }
+
+    imageStore(percentile_out, ivec2(0), vec4(metered_log2, 0.0, 0.0, 1.0));
+
+    // Clear for the next frame after the value has been captured.
+    for (uint index = 0u; index < count; ++index) {
+        histogram.bins[index] = 0u;
+    }
+}

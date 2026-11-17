@@ -1,0 +1,80 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Glint L2 parent mip: averages each 4 x 4 block of a freshly captured 128 x 128 card page into
+// the card's 32 x 32 slot in the always-resident parent atlas. The page table points at this slot
+// when the hi-res page is evicted, so sampling degrades instead of going black.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "glint_surface.glsl"
+
+void main() {
+    uint capture_index = gl_WorkGroupID.z;
+    if (capture_index >= sp.counts.y) {
+        return;
+    }
+    uint card = glint_capture_card(capture_index);
+    if (card >= sp.counts.x || glint_page_level(card) != 0u) {
+        return;
+    }
+    ivec2 texel = ivec2(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy);
+    if (texel.x >= int(GLINT_SURFACE_PARENT_SLOT) ||
+        texel.y >= int(GLINT_SURFACE_PARENT_SLOT)) {
+        return;
+    }
+
+    uint physical = glint_page_physical(card);
+    if (physical == GLINT_SURFACE_INVALID) {
+        return;
+    }
+    uint source = glint_surface_base(physical, 0u, 0u, GLINT_SURFACE_PAGE);
+    uint parent_page = glint_page_word(card, 2u);
+    uint parent_xy = glint_page_word(card, 3u);
+    uint base_x = parent_xy & 0xFFFFu;
+    uint base_y = parent_xy >> 16u;
+    uint destination = glint_surface_base(parent_page, base_x, base_y, GLINT_SURFACE_PARENT_SLOT);
+
+    vec3 albedo = vec3(0.0);
+    vec3 normal = vec3(0.0);
+    vec3 emissive = vec3(0.0);
+    vec3 direct = vec3(0.0);
+    float depth = 0.0;
+    float validity = 0.0;
+    for (uint oy = 0u; oy < 4u; ++oy) {
+        for (uint ox = 0u; ox < 4u; ++ox) {
+            uint x = uint(texel.x) * 4u + ox;
+            uint y = uint(texel.y) * 4u + oy;
+            uint w0 = glint_surface_word(source, GLINT_SURFACE_PAGE, x, y, 0u);
+            uint w1 = glint_surface_word(source, GLINT_SURFACE_PAGE, x, y, 1u);
+            uint w2 = glint_surface_word(source, GLINT_SURFACE_PAGE, x, y, 2u);
+            uint w3 = glint_surface_word(source, GLINT_SURFACE_PAGE, x, y, 3u);
+            uint w4 = glint_surface_word(source, GLINT_SURFACE_PAGE, x, y, 4u);
+            float alpha = unpackUnorm4x8(w0).a;
+            albedo += glint_decode_albedo(w0);
+            normal += glint_decode_card_normal(w1);
+            emissive += glint_decode_emissive(w2);
+            direct += glint_decode_direct(w3, w4);
+            depth += glint_decode_depth(w1);
+            validity += alpha;
+        }
+    }
+    albedo /= 16.0;
+    normal = normalize(normal);
+    emissive /= 16.0;
+    direct /= 16.0;
+    depth /= 16.0;
+    validity /= 16.0;
+
+    glint_surface_write(destination, uint(texel.x), uint(texel.y), 0u,
+                        glint_encode_albedo(albedo, validity));
+    glint_surface_write(destination, uint(texel.x), uint(texel.y), 1u,
+                        glint_encode_normal_depth(normal, depth));
+    glint_surface_write(destination, uint(texel.x), uint(texel.y), 2u,
+                        glint_encode_emissive(emissive));
+    glint_surface_write(destination, uint(texel.x), uint(texel.y), 3u,
+                        glint_encode_direct_lo(direct));
+    glint_surface_write(destination, uint(texel.x), uint(texel.y), 4u,
+                        glint_encode_direct_hi(direct));
+}
+

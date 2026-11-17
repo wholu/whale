@@ -1,0 +1,89 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Cloud SkyAO hemisphere filter, one invocation per destination texel.
+//
+// * unlike the sun-shadow filter this is not a 2x2 spatial blur and does not halve the map,
+// * each destination texel integrates 4x4 = 64 hemisphere directions around its own centre,
+// using the reference's `UniformSampleHemisphere` (MonteCarlo.ush:234-246),
+// * the horizon offset is `dir.xy * layerStartHeight / dir.z`, converted to UVs through the
+// texel world size (VolumetricCloudRendering.cpp:1966-1967),
+// * depth and mean extinction are linear averages, while the optical depth is rebuilt from the
+// average transmittance so a fully occluded hemisphere saturates to 100 instead of -log(0).
+//
+// The CPU oracle is renderer::filter_cloud_sky_ao in engine/renderer/src/CloudSkyAO.cpp. Keep the
+// 64-sample loop, the aperture mapping and the transmittance reconstruction in sync with it.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// std140 layout shared with renderer::CloudSkyAOFilterPass (48 bytes).
+layout(set = 0, binding = 0, std140) uniform SkyAOFilterUniforms {
+    vec4 size_inv_size;              // x/y resolution, z/w 1/resolution
+    vec4 texel_world_size_inv_size;  // x/y texel world size in metres, z/w its inverse
+    vec4 params;                     // x layer start height m, y aperture mul, z aperture add
+} filter_params;
+
+layout(set = 0, binding = 1) uniform sampler2D source_map;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D destination_map;
+
+const float kSamplesPerAxis = 4.0;
+const float kSampleCount = kSamplesPerAxis * kSamplesPerAxis;
+const float kPi = 3.14159265358979323846;
+
+// MonteCarlo.ush:234-246. The returned vector stays in the filter's local Z-up space: x/y are the
+// horizontal map axes and z is the cosine-weighted elevation. The project's Y-up world does not
+// enter until the offset is applied, exactly like the reference's filter.
+vec3 uniform_sample_hemisphere(vec2 e) {
+    const float phi = 2.0 * kPi * e.x;
+    const float cos_theta = clamp(e.y, 0.0, 1.0);
+    const float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+    return vec3(sin_theta * cos(phi), sin_theta * sin(phi), cos_theta);
+}
+
+void main() {
+    const ivec2 center = ivec2(gl_GlobalInvocationID.xy);
+    const int resolution = int(filter_params.size_inv_size.x + 0.5);
+    if (center.x >= resolution || center.y >= resolution) {
+        return;
+    }
+
+    const vec2 center_uv =
+        (vec2(center) + vec2(0.5)) * filter_params.size_inv_size.zw;
+
+    float depth_sum = 0.0;
+    float extinction_sum = 0.0;
+    float transmittance_sum = 0.0;
+
+ // VolumetricCloud.usf:2033-2058: the sample coordinate advances by 1 while the bound is 4,
+ // so the effective values are 0.125, 1.125, 2.125 and 3.125.
+    for (float sample_u = 0.5 / kSamplesPerAxis; sample_u < kSamplesPerAxis;
+         sample_u += 1.0) {
+        for (float sample_v = 0.5 / kSamplesPerAxis; sample_v < kSamplesPerAxis;
+             sample_v += 1.0) {
+            const float zeta_u = sample_u / kSamplesPerAxis;
+ // VolumetricCloud.usf:2044: shrink the sampled solid angle toward the zenith when the
+ // user aperture scale is below one.
+            const float zeta_v =
+                filter_params.params.z +
+                filter_params.params.y * (sample_v / kSamplesPerAxis);
+            const vec3 direction = uniform_sample_hemisphere(vec2(zeta_u, zeta_v));
+
+            const vec2 world_offset =
+                direction.xy * filter_params.params.x / max(0.0000001, direction.z);
+            const vec2 uv_offset =
+                world_offset * filter_params.texel_world_size_inv_size.zw *
+                filter_params.size_inv_size.zw;
+
+            const vec3 data = texture(source_map, center_uv + uv_offset).rgb;
+            depth_sum += data.x;
+            extinction_sum += data.y;
+            transmittance_sum += exp(-data.z);
+        }
+    }
+
+ // VolumetricCloud.usf:2061-2064.
+    const float max_optical_depth =
+        transmittance_sum > 0.0 ? -log(transmittance_sum / kSampleCount) : 100.0;
+    imageStore(destination_map, center,
+               vec4(depth_sum / kSampleCount, extinction_sum / kSampleCount,
+                    max_optical_depth, 0.0));
+}

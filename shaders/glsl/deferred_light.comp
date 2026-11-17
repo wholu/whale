@@ -1,0 +1,725 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// R1 deferred lighting. One 8x8 compute group per pixel tile:
+// * reconstructs world position from depth with the inverse view-projection,
+// * evaluates the cascaded directional sun, the lights UBO point lights and split-sum IBL,
+// * writes the procedural sky for background pixels (depth == 1),
+// * stores Rgba16Float through a storage image.
+//
+// Set layout is documented in engine/renderer/include/whale/renderer/DeferredLighting.h. Set 3 is
+// declared by shadow.glsl so the same PCF/blend code as the forward pass is reused verbatim.
+
+#include "brdf.glsl"
+#include "glint.glsl"
+#include "ibl.glsl"
+#include "layered.glsl"
+#include "lobe.glsl"
+#include "octahedral.glsl"
+#include "shadow.glsl"
+#include "sky.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform CameraUniforms {
+    mat4 view;
+    mat4 projection;
+    mat4 view_projection;
+    mat4 prev_view_projection;
+    mat4 view_projection_unjittered;
+    vec4 camera_position_exposure; // xyz = position, w = exposure
+} camera;
+
+struct GpuLight {
+    vec4 position_range;  // xyz = position, w = range
+    vec4 color_intensity; // rgb = color * intensity
+    vec4 direction_type;  // xyz = spot direction, w = 0 point / 1 spot
+    vec4 spot_params;     // x = cos(inner), y = cos(outer)
+};
+
+layout(set = 0, binding = 1, std140) uniform Lights {
+    vec4 direction; // xyz = surface-to-light direction
+    vec4 color;     // rgb = color * intensity
+    vec4 ambient;   // rgb ambient fallback
+    vec4 counts;    // x = active point/spot count
+    GpuLight lights[8];
+} lights;
+
+layout(set = 0, binding = 2, std140) uniform ViewParams {
+    mat4 inv_view_projection;
+    vec4 debug_flags; // x = debug view, y = IBL enabled, z = direct lighting enabled
+    vec4 sky_params;  // x = sky intensity, yzw = direction to sun
+    vec4 sun_color;
+} view;
+
+layout(set = 1, binding = 0) uniform sampler2D gbuffer_albedo;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_material;
+layout(set = 1, binding = 3) uniform sampler2D gbuffer_depth;
+
+layout(set = 2, binding = 0) uniform samplerCube irradiance_cube;
+layout(set = 2, binding = 1) uniform samplerCube prefiltered_cube;
+layout(set = 2, binding = 2) uniform sampler2D brdf_lut;
+
+layout(set = 4, binding = 0, rgba16f) uniform image2D lit_output;
+
+// R4 DBuffer. Coverage lives in albedo.a; untouched pixels stay 0 so the blend is skipped.
+layout(set = 5, binding = 0) uniform sampler2D decal_albedo;
+layout(set = 5, binding = 1) uniform sampler2D decal_normal;
+layout(set = 5, binding = 2) uniform sampler2D decal_material;
+
+// Glint L1 probe field. When probes are disabled the pass binds a 1x1 empty atlas and an
+// enabled=0 block, so the shader always takes the IBL fallback.
+layout(set = 6, binding = 0) uniform sampler2D glint_irradiance;
+layout(set = 6, binding = 1) uniform sampler2D glint_depth;
+layout(set = 6, binding = 2, std140) uniform GlintVolume {
+    vec4 origin;
+    vec4 spacing;
+    uvec4 dims;
+    vec4 params; // x intensity, y hysteresis, z max distance, w relocation threshold
+    uvec4 tracing; // x rays, y seed, z frame, w enabled
+    uvec4 atlas;   // x irradiance texels, y depth texels, z tiles_x, y tiles_y
+    vec4 sun_direction;
+    vec4 sun_color;
+    vec4 sky_ambient;
+    uvec4 scene;
+    vec4 camera_position;
+    vec4 limits; // x max ray radiance, y edge fade, z full confidence weight
+    uvec4 quality; // x P1 quality bits, y frame, z debug mode, w reserved
+    vec4 world;      // x enabled, y far-field weight, z max retained history, w far sun vis
+    uvec4 residency; // xyz atlas tile rotation, w snap generation
+    uvec4 anchors;
+} glint;
+
+struct GlintProbeState {
+    vec4 offset_blend;
+    vec4 normal_frames;
+};
+
+layout(set = 6, binding = 3, std430) readonly buffer GlintProbeStates {
+    GlintProbeState glint_probe_states[];
+};
+
+#include "glint_diffuse.glsl"
+
+// AmbientVolume field. Binding 0 is the header + records; binding 1 is the compact per-voxel
+// culling grid (count + priority-descending volume indices). Disabled frames bind an enabled=0
+// header, so the sample below returns the identity and the sky/Glint ambient is unchanged.
+layout(set = 8, binding = 0, std140) uniform AmbientVolumeParams {
+    vec4 grid_min;
+    vec4 grid_max;
+    uvec4 grid_resolution;
+    uvec4 counts;
+    vec4 records[448];
+} ambient_volumes;
+layout(set = 8, binding = 1, std430) readonly buffer AmbientVolumeGrid {
+    uint voxels[];
+} ambient_volume_grid;
+
+#include "ambient_volume.glsl"
+
+// Trilinear + Chebyshev probe interpolation.
+//
+// Radiometric contract: the atlas stores E/pi (cosine-weighted average incoming radiance), the
+// same quantity as the R1 IBL irradiance cube. The returned irradiance is therefore a drop-in
+// replacement for `texture(irradiance_cube, N).rgb`; callers must not add the two together.
+struct GlintProbeSample {
+    vec3 irradiance; // E/pi over the valid probes, in IBL cube units
+    float weight;    // sum of crushed interpolation weights (diagnostic)
+    float coverage;  // 0 = IBL only, 1 = the probe field replaces the IBL diffuse
+    vec3 validity;   // debug: valid trilinear fraction, confidence, edge fade
+    uint probes;     // valid probes that contributed
+};
+
+GlintProbeSample sample_glint_probes(vec3 world, vec3 normal) {
+    GlintProbeSample result;
+    result.irradiance = vec3(0.0);
+    result.weight = 0.0;
+    result.coverage = 0.0;
+    result.validity = vec3(0.0);
+    result.probes = 0u;
+    if (glint.tracing.w == 0u) {
+        return result;
+    }
+    vec3 extent_max = glint.origin.xyz + glint.spacing.xyz * vec3(glint.dims.xyz);
+    if (any(lessThan(world, glint.origin.xyz)) || any(greaterThan(world, extent_max))) {
+        return result;
+    }
+    vec3 coordinate = (world - glint.origin.xyz) / glint.spacing.xyz - 0.5;
+    vec3 base_float = clamp(floor(coordinate), vec3(0.0),
+                            vec3(glint.dims.xyz) - vec3(2.0));
+    ivec3 base = ivec3(base_float);
+ // Recompute the fraction from the clamped base so the border probe is used exactly at the
+ // volume min/max instead of interpolating from an off-by-one corner cell.
+    vec3 alpha = clamp(coordinate - base_float, vec3(0.0), vec3(1.0));
+    uint tiles_x = max(glint.atlas.z, 1u);
+    uint irr_stride = glint.atlas.x + 2u * GLINT_BORDER;
+    uint depth_stride = glint.atlas.y + 2u * GLINT_BORDER;
+ // The irradiance octahedron stores E/pi as a function of an incoming direction, so it is
+ // sampled along the SHADING NORMAL for every probe. The depth moments describe where this
+ // pixel sits relative to each probe and are sampled along the probe-to-pixel direction.
+ // Mixing the two roles up makes the field return the surface's own outgoing radiance.
+    vec3 irradiance_direction = normalize(normal);
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    float valid_trilinear = 0.0;
+    float total_trilinear = 0.0;
+    float visibility_support = 0.0;
+    for (uint oz = 0u; oz <= 1u; ++oz) {
+        for (uint oy = 0u; oy <= 1u; ++oy) {
+            for (uint ox = 0u; ox <= 1u; ++ox) {
+                uvec3 offset = uvec3(ox, oy, oz);
+                uvec3 probe_coord = uvec3(base) + offset;
+                uvec3 slot_coord =
+                    glint_probe_slot(probe_coord, glint.dims.xyz, glint.residency.xyz);
+                uint probe = glint_slot_linear(slot_coord, glint.dims.xyz);
+ // Defensive bound: a mismatched dims/atlas configuration must not read past the
+ // probe-state buffer.
+                if (probe >= uint(glint_probe_states.length())) {
+                    continue;
+                }
+ // A probe tile that now holds a different world cell must not contribute the
+ // evicted cell's irradiance. The probe update/bounds passes use the same tag;
+ // skipping here drops coverage toward the IBL fallback until the tile is traced.
+                if (glint.world.x > 0.5 &&
+                    abs(glint_probe_states[probe].normal_frames.w -
+                        glint_cell_tag(probe_coord, glint.anchors)) > 0.5) {
+                    continue;
+                }
+                float trilinear = glint_trilinear_weight(alpha, offset);
+                total_trilinear += trilinear;
+                uint tile_x = probe % tiles_x;
+                uint tile_y = probe / tiles_x;
+                ivec2 depth_base = ivec2(tile_x * depth_stride, tile_y * depth_stride);
+                vec3 probe_position = glint.origin.xyz +
+                                      (vec3(probe_coord) + 0.5) * glint.spacing.xyz +
+                                      glint_probe_states[probe].offset_blend.xyz;
+                vec3 to_probe = probe_position - world;
+                float distance = length(to_probe);
+                if (distance <= 1.0e-5) {
+                    continue;
+                }
+                vec3 direction = -to_probe / distance;
+                vec4 moments = glint_sample_tile(glint_depth, depth_base, int(depth_stride),
+                                                 int(glint.atlas.y), direction);
+ // Untraced probes keep alpha 0 and are excluded; the coverage term then lowers
+ // the probe weight so they fall back to the IBL below.
+                if (moments.a < 0.5) {
+                    continue;
+                }
+                valid_trilinear += trilinear;
+                float visibility = glint_chebyshev(moments.r, moments.g,
+                                                   distance * (1.0 - 0.02));
+ // Confidence-weighted blend: a depth-moment distribution with a large relative
+ // variance is a less trustworthy estimate, so it contributes less weight and
+ // lowers the coverage, blending the pixel back to the IBL. Gated by the quality
+ // bit so `--glint` alone keeps the R12 result exactly.
+                float probe_confidence = 1.0;
+                if ((glint.quality.x & 4u) != 0u) {
+                    float moment_mean = max(moments.r, 1.0e-3);
+                    float moment_variance = max(moments.g - moments.r * moments.r, 0.0);
+                    float relative = sqrt(moment_variance) / moment_mean;
+                    probe_confidence = 1.0 / (1.0 + 16.0 * relative * relative);
+                }
+                visibility_support += trilinear * visibility * probe_confidence;
+                float normal_weight = glint_probe_normal_weight(to_probe, normal);
+                float weight = glint_weight_crush(trilinear * normal_weight * visibility) *
+                               probe_confidence;
+                if (weight <= 1.0e-4) {
+                    continue;
+                }
+                ivec2 irr_base = ivec2(tile_x * irr_stride, tile_y * irr_stride);
+                vec4 texel = glint_sample_tile(glint_irradiance, irr_base, int(irr_stride),
+                                               int(glint.atlas.x), irradiance_direction);
+                sum += texel.rgb * weight;
+                total += weight;
+                result.probes += 1u;
+            }
+        }
+    }
+    float valid_fraction =
+        total_trilinear > 1.0e-5 ? valid_trilinear / total_trilinear : 0.0;
+    vec3 local = (world - glint.origin.xyz) /
+                 max(glint.spacing.xyz * vec3(glint.dims.xyz), vec3(1.0e-5));
+    float edge_fade = glint_edge_fade(local, glint.limits.y);
+    result.weight = total;
+    result.validity = vec3(clamp(valid_fraction, 0.0, 1.0),
+                           clamp(visibility_support / max(glint.limits.z, 1.0e-4), 0.0, 1.0),
+                           edge_fade);
+    result.coverage =
+        glint_field_coverage(valid_fraction, edge_fade, visibility_support, glint.limits.z);
+ // No usable weighted average must fall back exactly instead of blending a zero probe term.
+    result.coverage *= total > 1.0e-5 ? 1.0 : 0.0;
+    result.irradiance = total > 1.0e-5 ? sum / total : vec3(0.0);
+    return result;
+}
+
+// Same response as pbr.frag so directional/point parity holds pixel for pixel.
+vec3 evaluate_brdf(vec3 N, vec3 V, vec3 L, vec3 albedo, vec3 F0, float metallic, float roughness) {
+    return evaluate_brdf_standard(N, V, L, albedo, F0, metallic, roughness);
+}
+
+vec3 evaluate_point_lights(vec3 N, vec3 V, vec3 T, vec3 world, vec3 albedo, vec3 F0, float metallic,
+                           float roughness, MaterialLobes lobes) {
+    vec3 color = vec3(0.0);
+    int count = int(lights.counts.x);
+    for (int index = 0; index < count && index < 8; ++index) {
+        GpuLight light = lights.lights[index];
+        vec3 to_light = light.position_range.xyz - world;
+        float distance_sq = max(dot(to_light, to_light), 1.0e-4);
+        float distance = sqrt(distance_sq);
+        vec3 L = to_light / max(distance, 1.0e-4);
+        float NoL = saturate(dot(N, L));
+        if (NoL <= 0.0) {
+            continue;
+        }
+
+        float range = max(light.position_range.w, 1.0e-3);
+        float radial = saturate(1.0 - pow(distance / range, 4.0));
+        radial *= radial;
+
+        float spot = 1.0;
+        if (light.direction_type.w > 0.5) {
+            float cos_angle = dot(-L, normalize(light.direction_type.xyz));
+            spot = smoothstep(light.spot_params.y, light.spot_params.x, cos_angle);
+        }
+
+        vec3 illuminance = light.color_intensity.rgb * NoL / distance_sq * (radial * spot);
+        color += illuminance *
+                 evaluate_brdf_lobes(N, V, L, albedo, F0, metallic, roughness, T, lobes);
+    }
+    return color;
+}
+
+// Weighted closure evaluation. Each closure is integrated independently with the same BRDF the
+// single-layer path uses; the effective closure weight already includes normalization and the
+// clearcoat attenuation, so the sum of the four lobes cannot exceed the incident energy.
+vec3 evaluate_closure_brdf(ClosureLobe lobe, vec3 V, vec3 L, vec3 T) {
+    MaterialLobes lobes;
+    lobes.clearcoat = 0.0;
+    lobes.clearcoat_roughness = 0.1;
+    lobes.clearcoat_f0 = 0.04;
+    lobes.coat_normal = lobe.normal;
+    lobes.coat_normal_blend = 0.0;
+    lobes.sheen = 0.0;
+    lobes.sheen_tint = vec3(1.0);
+    lobes.sheen_roughness = 0.5;
+    lobes.anisotropy = 0.0;
+    lobes.transmission = 0.0;
+    lobes.transmission_ior = lobe.ior;
+
+    vec3 albedo = vec3(0.0);
+    vec3 f0 = vec3(0.0);
+    float metallic = 0.0;
+    float roughness = 1.0;
+    if (lobe.type == LAYERED_CLOSURE_DIFFUSE) {
+        albedo = lobe.diffuse;
+    } else if (lobe.type == LAYERED_CLOSURE_TRANSMISSION) {
+        albedo = lobe.diffuse;
+        f0 = lobe.f0;
+        lobes.transmission = 1.0;
+    } else if (lobe.type == LAYERED_CLOSURE_CLEARCOAT) {
+        lobes.clearcoat = 1.0;
+        lobes.clearcoat_roughness = lobe.roughness;
+ // ClosureModel.cpp derives a clearcoat's F0 from its authored IOR; lobe.f0 already holds
+ // that value, so the direct lobe uses the same reflectance as the IBL half.
+        lobes.clearcoat_f0 = clamp(lobe.f0.r, 0.0, 1.0);
+    } else {
+        f0 = lobe.f0;
+        roughness = lobe.roughness;
+    }
+    return lobe.weight *
+           evaluate_brdf_lobes(lobe.normal, V, L, albedo, f0, metallic, roughness, T, lobes);
+}
+
+vec3 evaluate_closure_directional(ClosureStack stack, vec3 V, vec3 L, float shadow_factor) {
+    vec3 color = vec3(0.0);
+    for (uint index = 0u; index < stack.closure_count; ++index) {
+        ClosureLobe lobe = stack.lobes[index];
+        if (lobe.weight <= 0.0) {
+            continue;
+        }
+        float NoL = saturate(dot(lobe.normal, L));
+        if (NoL <= 0.0) {
+            continue;
+        }
+        vec3 T = brdf_tangent(lobe.normal);
+        color += lights.color.rgb * NoL * shadow_factor *
+                 evaluate_closure_brdf(lobe, V, L, T);
+    }
+    return color;
+}
+
+vec3 evaluate_closure_point_lights(ClosureStack stack, vec3 V, vec3 world) {
+    vec3 color = vec3(0.0);
+    int count = int(lights.counts.x);
+    for (int index = 0; index < count && index < 8; ++index) {
+        GpuLight light = lights.lights[index];
+        vec3 to_light = light.position_range.xyz - world;
+        float distance_sq = max(dot(to_light, to_light), 1.0e-4);
+        float distance = sqrt(distance_sq);
+        vec3 L = to_light / max(distance, 1.0e-4);
+
+        float range = max(light.position_range.w, 1.0e-3);
+        float radial = saturate(1.0 - pow(distance / range, 4.0));
+        radial *= radial;
+        float spot = 1.0;
+        if (light.direction_type.w > 0.5) {
+            float cos_angle = dot(-L, normalize(light.direction_type.xyz));
+            spot = smoothstep(light.spot_params.y, light.spot_params.x, cos_angle);
+        }
+        vec3 illuminance = light.color_intensity.rgb / distance_sq * (radial * spot);
+
+        for (uint lobe_index = 0u; lobe_index < stack.closure_count; ++lobe_index) {
+            ClosureLobe lobe = stack.lobes[lobe_index];
+            if (lobe.weight <= 0.0) {
+                continue;
+            }
+            float NoL = saturate(dot(lobe.normal, L));
+            if (NoL <= 0.0) {
+                continue;
+            }
+            vec3 T = brdf_tangent(lobe.normal);
+            color += illuminance * NoL * evaluate_closure_brdf(lobe, V, L, T);
+        }
+    }
+    return color;
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(lit_output);
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+ // The raster path uses a negative viewport height: UV +Y points down while NDC +Y is the top
+ // row. Reconstruct with the same mapping as sky.frag.
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float depth = texelFetch(gbuffer_depth, coord, 0).r;
+
+    if (depth >= 1.0) {
+ // The forward sky pass and this compute pass both use the engine's Y-up NDC mapping
+ // (negative-height viewport for the raster sky), so the background ray reconstructs from
+ // the same ndc and matches the forward sky pixel for pixel.
+        vec2 sky_ndc = ndc;
+        vec4 far_point = view.inv_view_projection * vec4(sky_ndc, 1.0, 1.0);
+        vec3 direction = normalize(far_point.xyz / far_point.w - camera.camera_position_exposure.xyz);
+ // Below the geometric horizon the forward sky samples the ground half of the sky-view LUT,
+ // which stores this constant (see atmosphere_skyview.frag). Use the same constant so the
+ // deferred background matches the forward sky instead of marching towards zero.
+        const float camera_height_km =
+            max(camera.camera_position_exposure.y, 0.0) * 0.001 + 0.001;
+        const float view_radius = WHALE_ATMO_BOTTOM_RADIUS_KM + camera_height_km;
+        const bool intersects_ground =
+            atmosphere_ray_sphere_nearest(vec3(0.0, view_radius, 0.0), direction,
+                                          WHALE_ATMO_BOTTOM_RADIUS_KM) > 0.0;
+        vec3 color = intersects_ground
+                         ? vec3(0.004, 0.0045, 0.005)
+                         : max(atmosphere_sky_raymarch(direction, normalize(view.sky_params.yzw),
+                                                       max(view.sun_color.rgb, vec3(0.0)) *
+                                                           max(view.sky_params.x, 0.0),
+                                                       camera_height_km, 28) +
+                                   atmosphere_sun_disk_analytic(direction,
+                                                                normalize(view.sky_params.yzw),
+                                                                max(view.sun_color.rgb, vec3(0.0)) *
+                                                                    max(view.sky_params.x, 0.0),
+                                                                camera_height_km),
+                               vec3(0.0));
+ // Match the visible sky pass's dither so the two evaluators agree after tonemapping.
+        color *= 1.0 + (atmosphere_dither(gl_GlobalInvocationID.xy) - 0.5) * 0.0035;
+        imageStore(lit_output, coord, vec4(color, 1.0));
+        return;
+    }
+
+    vec4 clip = view.inv_view_projection * vec4(ndc, depth, 1.0);
+    vec3 world = clip.xyz / clip.w;
+
+    vec3 albedo = texelFetch(gbuffer_albedo, coord, 0).rgb;
+    float albedo_alpha = texelFetch(gbuffer_albedo, coord, 0).a;
+    vec4 nrm = texelFetch(gbuffer_normal, coord, 0);
+    vec4 mat = texelFetch(gbuffer_material, coord, 0);
+    vec3 N = normalize(nrm.xyz);
+    float roughness = saturate(mat.r);
+    float metallic = saturate(mat.g);
+    float ao = saturate(mat.b);
+ // Bits 1..7 of the flags byte carry the layered material id (0 = single-layer PBR).
+    uint packed_flags = uint(mat.a * 255.0 + 0.5);
+    bool no_shadow = (packed_flags & 1u) != 0u;
+    uint layered_id = packed_flags >> 1u;
+
+ // R4 deferred decals: replace the surface attributes before any lighting term is evaluated,
+ // so albedo, normal, roughness and metallic respond exactly like authored material data.
+    vec4 decal_albedo_sample = texelFetch(decal_albedo, coord, 0);
+    if (decal_albedo_sample.a > 0.0) {
+        float coverage = saturate(decal_albedo_sample.a);
+        vec4 decal_normal_sample = texelFetch(decal_normal, coord, 0);
+        float decal_metallic = texelFetch(decal_material, coord, 0).r;
+        vec3 decal_world_normal = octahedral_decode(decal_normal_sample.rg);
+        albedo = mix(albedo, decal_albedo_sample.rgb, coverage);
+        N = normalize(mix(N, decal_world_normal, coverage));
+        roughness = mix(roughness, decal_normal_sample.b, coverage);
+        metallic = mix(metallic, decal_metallic, coverage);
+    }
+
+    vec3 V = normalize(camera.camera_position_exposure.xyz - world);
+    float view_depth = -(camera.view * vec4(world, 1.0)).z;
+    LayeredStack layered = layered_empty_stack(N, 0u);
+    ClosureStack closure_stack = layered_closure_empty(N);
+    bool layered_active = false;
+    bool closure_active = false;
+    if (layered_id != 0u) {
+        float mask = 1.0;
+        if (layered_materials.materials[layered_id].header.z > 0.5) {
+ // The GBuffer albedo alpha carries the spatial coverage mask for coated materials.
+            mask = saturate(albedo_alpha);
+        }
+        if (layered_materials.materials[layered_id].header.w > 0.5) {
+            closure_stack = layered_closure_compose(layered_id, N, V, mask);
+            albedo = closure_stack.diffuse;
+            N = closure_stack.normal;
+            roughness = closure_stack.roughness;
+            metallic = closure_stack.metallic;
+            closure_active = true;
+        } else {
+            layered = layered_compose(layered_id, N, V, mask);
+            albedo = layered.diffuse;
+            N = layered.normal;
+            roughness = layered.roughness;
+            metallic = layered.metallic;
+            layered_active = true;
+        }
+    }
+    vec3 F0 = closure_active ? closure_stack.f0
+                             : (layered_active ? layered.f0 : mix(vec3(0.04), albedo, metallic));
+
+    MaterialLobes lobes;
+    lobes.clearcoat = 0.0;
+    lobes.clearcoat_roughness = 0.1;
+    lobes.clearcoat_f0 = 0.04;
+    lobes.coat_normal = N;
+    lobes.coat_normal_blend = 0.0;
+    lobes.sheen = 0.0;
+    lobes.sheen_tint = vec3(1.0);
+    lobes.sheen_roughness = 0.5;
+    lobes.anisotropy = 0.0;
+    lobes.transmission = 0.0;
+    lobes.transmission_ior = 1.5;
+    if (layered_active) {
+        lobes.clearcoat = saturate(layered.clearcoat);
+        lobes.clearcoat_roughness = clamp_roughness(layered.clearcoat_roughness);
+ // The slab record carries the same authored coat IOR sentinel as the forward material;
+ // layered_compose has already converted it to F0 with the shared dielectric formula.
+        lobes.clearcoat_f0 = layered.clearcoat_f0;
+        lobes.coat_normal = layered.coat_normal;
+        lobes.coat_normal_blend = saturate(layered.coat_normal_blend);
+        lobes.sheen = saturate(layered.sheen);
+        lobes.sheen_tint = saturate(layered.sheen_tint);
+        lobes.sheen_roughness = clamp_roughness(layered.sheen_roughness);
+        lobes.anisotropy = clamp(layered.anisotropy, -1.0, 1.0);
+        lobes.transmission = saturate(layered.transmission);
+        lobes.transmission_ior = clamp(layered.transmission_ior, 1.0001, 3.0);
+    }
+ // The deferred GBuffer has no tangent frame; derive a stable tangent from the normal.
+    vec3 T = brdf_tangent(N);
+
+    float shadow_factor = 1.0;
+    if (!no_shadow) {
+        shadow_factor = sample_shadow(world, N, view_depth);
+    }
+
+ // the reference folds the cloud shadow map into the light colour before lighting is evaluated
+ // (DeferredLightPixelShaders.usf:246) rather than into the cast-shadow factor, so it applies
+ // to no-shadow surfaces too. The receiver returns 1 on the white/zero fallback, so the
+ // disabled path is unchanged.
+    const float cloud_shadow_factor = sample_cloud_shadow(world);
+
+    vec3 color = vec3(0.0);
+    if (view.debug_flags.z > 0.5) {
+        vec3 L = normalize(lights.direction.xyz);
+        if (closure_active) {
+            color += evaluate_closure_directional(closure_stack, V, L,
+                                                  shadow_factor * cloud_shadow_factor);
+            color += evaluate_closure_point_lights(closure_stack, V, world);
+        } else {
+            float NoL = saturate(dot(N, L));
+            if (NoL > 0.0) {
+                color += lights.color.rgb * NoL * shadow_factor * cloud_shadow_factor *
+                         evaluate_brdf_lobes(N, V, L, albedo, F0, metallic, roughness, T, lobes);
+            }
+            color += evaluate_point_lights(N, V, T, world, albedo, F0, metallic, roughness, lobes);
+        }
+    }
+
+    vec3 probe_irradiance = vec3(0.0);
+    vec3 ibl_diffuse = vec3(0.0);
+    vec3 probe_diffuse = vec3(0.0);
+    vec3 glint_l2_irradiance = vec3(0.0);
+    float glint_l2_coverage = 0.0;
+    GlintProbeSample probe_field;
+    probe_field.irradiance = vec3(0.0);
+    probe_field.weight = 0.0;
+    probe_field.coverage = 0.0;
+    probe_field.validity = vec3(0.0);
+    probe_field.probes = 0u;
+    if (view.debug_flags.y > 0.5) {
+        probe_field = sample_glint_probes(world, N);
+        probe_irradiance = probe_field.irradiance * glint.params.x;
+        float ibl_NoV = max(dot(N, V), 1.0e-4);
+ // One split-terms fetch for both halves. The IBL diffuse weight is the complement of the
+ // specular half (ibl.glsl), so the Glint probe field must use the same weight or replacing
+ // the IBL term would change its energy.
+        IblSplit ibl_split = ibl_split_terms(brdf_lut, F0, roughness, ibl_NoV);
+        float ibl_kD = ibl_diffuse_weight(ibl_split, metallic);
+        ibl_diffuse = ibl_diffuse_term(irradiance_cube, ibl_split, N, albedo, metallic, ao);
+        vec3 ibl_specular = ibl_specular_term(prefiltered_cube, ibl_split, N, V, roughness, ao);
+        vec3 ambient_diffuse = ibl_diffuse;
+        if (glint.tracing.w != 0u && probe_field.coverage > 0.0) {
+ // Same weight as ibl_diffuse_term, so the probe field REPLACES the IBL diffuse term
+ // instead of adding to it. A non-finite probe sample falls back.
+            vec3 probe_energy = max(probe_field.irradiance * glint.params.x, vec3(0.0));
+            if (any(isnan(probe_energy)) || any(isinf(probe_energy))) {
+                probe_energy = vec3(0.0);
+                probe_field.coverage = 0.0;
+            }
+            probe_diffuse = albedo * ibl_kD * probe_energy * ao;
+            ambient_diffuse = mix(ibl_diffuse, probe_diffuse, probe_field.coverage);
+        }
+ // World-scale far field. Outside the local probe volume (or wherever probe coverage is
+ // incomplete) add the coarse sun lobe on top of the sky IBL: fallback = sky + far field.
+ // The term is gated by glint.world.x so --glint alone stays byte-identical.
+        if (glint.world.x > 0.5 && glint.world.y > 0.0) {
+            vec3 far_energy = glint_far_field_irradiance(normalize(N), glint.sun_direction.xyz,
+                                                         glint.sun_color.rgb, glint.world.w,
+                                                         glint.world.y);
+            if (!any(isnan(far_energy)) && !any(isinf(far_energy))) {
+                float far_coverage = 1.0 - clamp(probe_field.coverage, 0.0, 1.0);
+                ambient_diffuse += albedo * ibl_kD * max(far_energy, vec3(0.0)) * ao *
+                                   far_coverage;
+            }
+        }
+ // Glint L2 diffuse injection. The card radiosity is the same physical quantity as the sky
+ // diffuse term, so it replaces what remains of the diffuse ambient by its confidence
+ // weight. A miss, invalid texel or young history returns coverage 0 and leaves the L1/IBL
+ // result exactly as it was; a metal has kD 0, so both terms are zero and only specular
+ // remains.
+        GlintDiffuseSample l2_sample = glint_diffuse_sample(world, N);
+        if (l2_sample.hit && l2_sample.coverage > 0.0) {
+            vec3 l2_diffuse = albedo * ibl_kD * l2_sample.irradiance * ao;
+            ambient_diffuse = mix(ambient_diffuse, l2_diffuse, l2_sample.coverage);
+            glint_l2_irradiance = l2_sample.irradiance;
+            glint_l2_coverage = l2_sample.coverage;
+        }
+ // AmbientVolume zones run on top of whichever ambient the sky/Glint selection produced.
+ // A volume with content REPLACES the diffuse ambient at its blend weight (no double
+ // count), then the tint multiplies. Outside every volume the sample is the identity, so
+ // this block is exact for the feature-off path.
+        AmbientVolumeSample ambient_volume = sample_ambient_volumes(world);
+        if (ambient_volume.radiance_weight > 0.0) {
+            vec3 volume_diffuse =
+                albedo * ibl_kD * max(ambient_volume.radiance, vec3(0.0)) * ao;
+            ambient_diffuse =
+                mix(ambient_diffuse, volume_diffuse, ambient_volume.radiance_weight);
+        }
+        ambient_diffuse *= ambient_volume.diffuse_tint;
+        ibl_specular *= ambient_volume.specular_tint;
+        color += ambient_diffuse + ibl_specular;
+    }
+
+    if (closure_active) {
+        color += closure_stack.emissive;
+    } else if (layered_active) {
+ // Layered materials carry per-slab emission; the single-layer path reads its emission from
+ // the normal target's alpha channel (see below).
+        color += layered.emissive;
+    }
+
+ // Single-layer emissive transport. gbuffer.frag packs the emitted luminance into nrm.w; before
+ // this lane the deferred path dropped emissive entirely because the GBuffer had no attachment
+ // left (docs/deferred.md section 4). Emission is additive and independent of the albedo: a black
+ // body still emits, so the term is the packed luminance as a neutral value rather than an
+ // albedo-scaled one (the same rule Godot's forward path documents: "emission is additive, so
+ // it's independent from albedo"). Closure and layered materials already added their own
+ // emission, so the packed channel is only read on the single-layer path. The magnitude carries
+ // a one-unit facing bias, so it is removed before the scale: a non-emitter packs to 1 and
+ // contributes nothing.
+    if (!closure_active && !layered_active) {
+        float luminance = max(abs(nrm.w) - 1.0, 0.0) * 32.0;
+        if (luminance > 1.0e-6) {
+            color += vec3(luminance);
+        }
+    }
+
+    int debug = int(view.debug_flags.x + 0.5);
+    if (debug == 1) {
+        color = albedo;
+    } else if (debug == 2) {
+        color = N * 0.5 + 0.5;
+    } else if (debug == 3) {
+        color = vec3(clamp_roughness(roughness));
+    } else if (debug == 4) {
+        color = vec3(metallic);
+    } else if (debug == 5) {
+        color = vec3(ao);
+    } else if (debug == 8) {
+        color = vec3(shadow_factor);
+#ifdef UMBRA
+    } else if (debug == 12) {
+        color = umbra_debug_color(world, N, view_depth);
+#endif
+    } else if (debug == 10) {
+ // --gi-probes: probe irradiance only (E/pi after the intensity knob), gamma encoded.
+        color = pow(max(probe_irradiance, vec3(0.0)), vec3(1.0 / 2.2));
+    } else if (debug == 11) {
+ // Probe interpolation coverage: black outside the volume or with no valid probe, white
+ // when the probe field fully replaces the IBL diffuse term.
+        color = vec3(probe_field.coverage);
+    } else if (debug == 18) {
+ // Probe validity/confidence: R = valid trilinear fraction, G = weight confidence,
+ // B = edge fade. Any dark channel explains a fallback to the IBL ambient. View 12 belongs
+ // to Umbra page occupancy, so Glint uses the next free ID.
+        color = probe_field.validity;
+    } else if (debug == 13) {
+ // Probe/IBL diffuse ratio (luminance), 0.5 grey = calibrated parity.
+        float ibl_luma = dot(ibl_diffuse, vec3(0.2126, 0.7152, 0.0722));
+        float probe_luma = dot(probe_diffuse, vec3(0.2126, 0.7152, 0.0722));
+        float ratio = ibl_luma > 1.0e-6 ? probe_luma / ibl_luma : 1.0;
+        color = vec3(clamp(ratio * 0.5, 0.0, 1.0));
+    } else if (debug == 15) {
+ // --glint-quality-debug: confidence-weighted coverage (red) and validity (green); blue
+ // stays 0 so a screenshot distinguishes "no probes" from "low confidence".
+        color = vec3(probe_field.coverage, clamp(probe_field.validity.x, 0.0, 1.0), 0.0);
+    } else if (debug == 16) {
+ // --glint-diffuse-debug: the injected L2 radiosity after the user weight and confidence,
+ // gamma encoded. Black means "sky IBL only" for that pixel.
+        color = pow(max(glint_l2_irradiance * glint_l2_coverage, vec3(0.0)),
+                    vec3(1.0 / 2.2));
+    } else if (debug == 17) {
+ // --ambient-volumes-debug: R = highest local coverage, G = grid entries / max per voxel,
+ // B = radiance replacement weight. Black means the sky/Glint fallback.
+        AmbientVolumeSample volume_debug = sample_ambient_volumes(world);
+        float volume_count_norm =
+            float(volume_debug.considered) / max(float(ambient_volumes.counts.z), 1.0);
+        color = vec3(volume_debug.coverage, volume_count_norm, volume_debug.radiance_weight);
+    } else if (debug == 14) {
+ // --lamina-debug: left half = closure/slab count, right half = visible weights.
+ // Closure form shows the first two effective closure weights in red/green and the
+ // normalized coverage in blue; slab form keeps the S1 top/under/coverage view.
+        if (coord.x < size.x / 2) {
+            float visible_count =
+                closure_active ? float(closure_stack.closure_count) : float(layered.slab_count);
+            color = vec3(visible_count / 4.0);
+        } else if (closure_active) {
+            color = vec3(closure_stack.lobes[0].weight, closure_stack.lobes[1].weight,
+                         closure_stack.coverage);
+        } else {
+            color = vec3(layered.top_weight, layered.under_weight, layered.coverage);
+        }
+    }
+
+    if (any(isnan(color)) || any(isinf(color))) {
+        color = vec3(1.0, 0.0, 1.0);
+    }
+    imageStore(lit_output, coord, vec4(color, 1.0));
+}

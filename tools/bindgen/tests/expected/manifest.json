@@ -1,0 +1,232 @@
+{
+  "format": "whale-bindgen-manifest/1",
+  "abi_version": 1,
+  "manifest_hash": 18039766243430435378,
+  "types": [
+    {
+      "name": "DemoCharacter",
+      "category": "struct",
+      "id": 122689452889770209,
+      "schema_hash": 5800314997770138122,
+      "size": 128,
+      "alignment": 8,
+      "flags": 25,
+      "base": "",
+      "fields": [
+        {
+          "name": "position",
+          "kind": "vec3",
+          "type_name": "",
+          "offset": 0,
+          "size": 12,
+          "alignment": 4,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "rotation",
+          "kind": "quat",
+          "type_name": "",
+          "offset": 12,
+          "size": 16,
+          "alignment": 4,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "scale",
+          "kind": "vec3",
+          "type_name": "",
+          "offset": 28,
+          "size": 12,
+          "alignment": 4,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "alive",
+          "kind": "bool",
+          "type_name": "",
+          "offset": 40,
+          "size": 1,
+          "alignment": 1,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "health",
+          "kind": "int32",
+          "type_name": "",
+          "offset": 44,
+          "size": 4,
+          "alignment": 4,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "speed",
+          "kind": "float",
+          "type_name": "",
+          "offset": 48,
+          "size": 4,
+          "alignment": 4,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "target",
+          "kind": "entity",
+          "type_name": "",
+          "offset": 52,
+          "size": 4,
+          "alignment": 4,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "weapon",
+          "kind": "asset",
+          "type_name": "",
+          "offset": 56,
+          "size": 8,
+          "alignment": 8,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "name",
+          "kind": "string",
+          "type_name": "",
+          "offset": 64,
+          "size": 40,
+          "alignment": 8,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "damage",
+          "kind": "enum",
+          "type_name": "DemoDamageType",
+          "offset": 104,
+          "size": 1,
+          "alignment": 1,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "samples",
+          "kind": "int32",
+          "type_name": "",
+          "offset": 108,
+          "size": 4,
+          "alignment": 4,
+          "element_count": 4,
+          "flags": 1
+        }
+      ],
+      "enumerators": [      ]
+    },
+    {
+      "name": "DemoDamageType",
+      "category": "enum",
+      "id": 11290210180220460299,
+      "schema_hash": 7530294530333987169,
+      "size": 1,
+      "alignment": 1,
+      "flags": 4,
+      "base": "",
+      "fields": [      ],
+      "enumerators": [
+        {"name": "Physical", "value": 1},
+        {"name": "Fire", "value": 2},
+        {"name": "Ice", "value": 7}
+      ]
+    },
+    {
+      "name": "DemoMatrixHolder",
+      "category": "struct",
+      "id": 7557080065348138581,
+      "schema_hash": 12215122898545586747,
+      "size": 88,
+      "alignment": 4,
+      "flags": 1,
+      "base": "",
+      "fields": [
+        {
+          "name": "local_matrix",
+          "kind": "mat4",
+          "type_name": "",
+          "offset": 0,
+          "size": 64,
+          "alignment": 4,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "uv",
+          "kind": "vec2",
+          "type_name": "",
+          "offset": 64,
+          "size": 8,
+          "alignment": 4,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "color",
+          "kind": "vec4",
+          "type_name": "",
+          "offset": 72,
+          "size": 16,
+          "alignment": 4,
+          "element_count": 1,
+          "flags": 1
+        }
+      ],
+      "enumerators": [      ]
+    },
+    {
+      "name": "DemoTransform",
+      "category": "struct",
+      "id": 8117201706488348334,
+      "schema_hash": 17684072302368210972,
+      "size": 40,
+      "alignment": 4,
+      "flags": 25,
+      "base": "",
+      "fields": [
+        {
+          "name": "position",
+          "kind": "vec3",
+          "type_name": "",
+          "offset": 0,
+          "size": 12,
+          "alignment": 4,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "rotation",
+          "kind": "quat",
+          "type_name": "",
+          "offset": 12,
+          "size": 16,
+          "alignment": 4,
+          "element_count": 1,
+          "flags": 1
+        },
+        {
+          "name": "scale",
+          "kind": "vec3",
+          "type_name": "",
+          "offset": 28,
+          "size": 12,
+          "alignment": 4,
+          "element_count": 1,
+          "flags": 1
+        }
+      ],
+      "enumerators": [      ]
+    }
+  ]
+}

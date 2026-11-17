@@ -1,0 +1,1226 @@
+{
+  "schema": "whale.m14.demo-scene/1",
+  "generator": "whale M14 procedural demo asset generator",
+  "seed": 1407,
+  "license": "CC0-1.0",
+  "provenance": "original procedural work, no third-party assets",
+  "units": "meters",
+  "coordinate_system": {
+    "handedness": "right",
+    "up": "+Y",
+    "forward": "+Z"
+  },
+  "bounds": {
+    "min": [
+      -20.5,
+      0.0,
+      -20.5
+    ],
+    "max": [
+      20.5,
+      5.0,
+      20.5
+    ]
+  },
+  "ground_y": 0.0,
+  "assets": {
+    "courtyard.gltf": {
+      "triangles": 1308,
+      "primitives": [
+        {
+          "index": 0,
+          "material": "stone_floor",
+          "triangles": 748
+        },
+        {
+          "index": 1,
+          "material": "brick_wall",
+          "triangles": 400
+        },
+        {
+          "index": 2,
+          "material": "accent_blue",
+          "triangles": 160
+        }
+      ]
+    },
+    "column.gltf": {
+      "triangles": 1176,
+      "primitives": [
+        {
+          "index": 0,
+          "material": "stone_floor",
+          "triangles": 1080
+        },
+        {
+          "index": 1,
+          "material": "accent_blue",
+          "triangles": 96
+        }
+      ]
+    },
+    "crate.gltf": {
+      "triangles": 240,
+      "primitives": [
+        {
+          "index": 0,
+          "material": "accent_blue",
+          "triangles": 12
+        },
+        {
+          "index": 1,
+          "material": "dark_metal",
+          "triangles": 228
+        }
+      ]
+    },
+    "sphere_metal.gltf": {
+      "triangles": 4096,
+      "primitives": [
+        {
+          "index": 0,
+          "material": "dark_metal",
+          "triangles": 4096
+        }
+      ]
+    },
+    "sphere_stone.gltf": {
+      "triangles": 4096,
+      "primitives": [
+        {
+          "index": 0,
+          "material": "stone_floor",
+          "triangles": 4096
+        }
+      ]
+    },
+    "statue.gltf": {
+      "triangles": 3076,
+      "primitives": [
+        {
+          "index": 0,
+          "material": "stone_floor",
+          "triangles": 228
+        },
+        {
+          "index": 1,
+          "material": "dark_metal",
+          "triangles": 2656
+        },
+        {
+          "index": 2,
+          "material": "accent_blue",
+          "triangles": 192
+        }
+      ]
+    }
+  },
+  "materials": {
+    "stone_floor": {
+      "base_color_texture": "stone_floor.png",
+      "metallic": 0.0,
+      "roughness": 0.78,
+      "alpha_mode": "OPAQUE"
+    },
+    "brick_wall": {
+      "base_color_texture": "brick_wall.png",
+      "metallic": 0.0,
+      "roughness": 0.86,
+      "alpha_mode": "OPAQUE"
+    },
+    "dark_metal": {
+      "base_color_texture": "dark_metal.png",
+      "metallic": 0.92,
+      "roughness": 0.32,
+      "alpha_mode": "OPAQUE"
+    },
+    "accent_blue": {
+      "base_color_texture": "accent_blue.png",
+      "metallic": 0.05,
+      "roughness": 0.46,
+      "alpha_mode": "OPAQUE"
+    }
+  },
+  "entities": [
+    {
+      "name": "Architecture/Stonework",
+      "group": "Architecture",
+      "mesh": "courtyard.gltf",
+      "primitive": 0,
+      "primitives": [
+        0
+      ],
+      "material": "stone_floor",
+      "transform": {
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "static"
+      }
+    },
+    {
+      "name": "Architecture/Walls",
+      "group": "Architecture",
+      "mesh": "courtyard.gltf",
+      "primitive": 1,
+      "primitives": [
+        1
+      ],
+      "material": "brick_wall",
+      "transform": {
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "static"
+      }
+    },
+    {
+      "name": "Architecture/Inlays",
+      "group": "Architecture",
+      "mesh": "courtyard.gltf",
+      "primitive": 2,
+      "primitives": [
+        2
+      ],
+      "material": "accent_blue",
+      "transform": {
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "static"
+      }
+    },
+    {
+      "name": "Colonnade/Column_01",
+      "group": "Colonnade",
+      "mesh": "column.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "stone_floor",
+      "transform": {
+        "translation": [
+          -12.5,
+          0.0,
+          -16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          2.5,
+          0.4
+        ],
+        "offset": [
+          0.0,
+          2.5,
+          0.0
+        ],
+        "motion": "static"
+      }
+    },
+    {
+      "name": "Colonnade/Column_02",
+      "group": "Colonnade",
+      "mesh": "column.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "stone_floor",
+      "transform": {
+        "translation": [
+          -7.5,
+          0.0,
+          -16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          2.5,
+          0.4
+        ],
+        "offset": [
+          0.0,
+          2.5,
+          0.0
+        ],
+        "motion": "static"
+      }
+    },
+    {
+      "name": "Colonnade/Column_03",
+      "group": "Colonnade",
+      "mesh": "column.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "stone_floor",
+      "transform": {
+        "translation": [
+          -2.5,
+          0.0,
+          -16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          2.5,
+          0.4
+        ],
+        "offset": [
+          0.0,
+          2.5,
+          0.0
+        ],
+        "motion": "static"
+      }
+    },
+    {
+      "name": "Colonnade/Column_04",
+      "group": "Colonnade",
+      "mesh": "column.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "stone_floor",
+      "transform": {
+        "translation": [
+          2.5,
+          0.0,
+          -16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          2.5,
+          0.4
+        ],
+        "offset": [
+          0.0,
+          2.5,
+          0.0
+        ],
+        "motion": "static"
+      }
+    },
+    {
+      "name": "Colonnade/Column_05",
+      "group": "Colonnade",
+      "mesh": "column.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "stone_floor",
+      "transform": {
+        "translation": [
+          7.5,
+          0.0,
+          -16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          2.5,
+          0.4
+        ],
+        "offset": [
+          0.0,
+          2.5,
+          0.0
+        ],
+        "motion": "static"
+      }
+    },
+    {
+      "name": "Colonnade/Column_06",
+      "group": "Colonnade",
+      "mesh": "column.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "stone_floor",
+      "transform": {
+        "translation": [
+          12.5,
+          0.0,
+          -16.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          2.5,
+          0.4
+        ],
+        "offset": [
+          0.0,
+          2.5,
+          0.0
+        ],
+        "motion": "static"
+      }
+    },
+    {
+      "name": "Statue/Bronze_Figure",
+      "group": "Statue",
+      "mesh": "statue.gltf",
+      "primitive": 1,
+      "primitives": [
+        0,
+        1,
+        2
+      ],
+      "material": "dark_metal",
+      "transform": {
+        "translation": [
+          0.0,
+          0.0,
+          -6.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          1.1,
+          1.65,
+          1.1
+        ],
+        "offset": [
+          0.0,
+          1.65,
+          0.0
+        ],
+        "motion": "static"
+      }
+    },
+    {
+      "name": "Dynamics/Crate_01",
+      "group": "Dynamics",
+      "mesh": "crate.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "accent_blue",
+      "transform": {
+        "translation": [
+          10.0,
+          0.4,
+          14.0
+        ],
+        "rotation": [
+          0.0,
+          0.13052619,
+          0.0,
+          0.99144486
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          0.4,
+          0.4
+        ],
+        "motion": "dynamic",
+        "mass": 18.0,
+        "friction": 0.6,
+        "restitution": 0.05
+      }
+    },
+    {
+      "name": "Dynamics/Crate_02",
+      "group": "Dynamics",
+      "mesh": "crate.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "accent_blue",
+      "transform": {
+        "translation": [
+          10.86,
+          0.4,
+          14.16
+        ],
+        "rotation": [
+          0.0,
+          -0.06975647,
+          0.0,
+          0.99756405
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          0.4,
+          0.4
+        ],
+        "motion": "dynamic",
+        "mass": 18.0,
+        "friction": 0.6,
+        "restitution": 0.05
+      }
+    },
+    {
+      "name": "Dynamics/Crate_03",
+      "group": "Dynamics",
+      "mesh": "crate.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "accent_blue",
+      "transform": {
+        "translation": [
+          10.4,
+          1.2,
+          14.06
+        ],
+        "rotation": [
+          0.0,
+          0.190809,
+          0.0,
+          0.98162718
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          0.4,
+          0.4
+        ],
+        "motion": "dynamic",
+        "mass": 18.0,
+        "friction": 0.6,
+        "restitution": 0.05
+      }
+    },
+    {
+      "name": "Dynamics/Crate_04",
+      "group": "Dynamics",
+      "mesh": "crate.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "accent_blue",
+      "transform": {
+        "translation": [
+          -11.2,
+          0.4,
+          13.2
+        ],
+        "rotation": [
+          0.0,
+          -0.17364818,
+          0.0,
+          0.98480775
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          0.4,
+          0.4
+        ],
+        "motion": "dynamic",
+        "mass": 18.0,
+        "friction": 0.6,
+        "restitution": 0.05
+      }
+    },
+    {
+      "name": "Dynamics/Crate_05",
+      "group": "Dynamics",
+      "mesh": "crate.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "accent_blue",
+      "transform": {
+        "translation": [
+          -10.34,
+          0.4,
+          13.9
+        ],
+        "rotation": [
+          0.0,
+          0.04361939,
+          0.0,
+          0.99904822
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          0.4,
+          0.4
+        ],
+        "motion": "dynamic",
+        "mass": 18.0,
+        "friction": 0.6,
+        "restitution": 0.05
+      }
+    },
+    {
+      "name": "Dynamics/Crate_06",
+      "group": "Dynamics",
+      "mesh": "crate.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "accent_blue",
+      "transform": {
+        "translation": [
+          12.5,
+          0.4,
+          7.0
+        ],
+        "rotation": [
+          0.0,
+          0.3007058,
+          0.0,
+          0.95371695
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          0.4,
+          0.4
+        ],
+        "motion": "dynamic",
+        "mass": 18.0,
+        "friction": 0.6,
+        "restitution": 0.05
+      }
+    },
+    {
+      "name": "Dynamics/Crate_07",
+      "group": "Dynamics",
+      "mesh": "crate.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "accent_blue",
+      "transform": {
+        "translation": [
+          -13.0,
+          0.4,
+          3.0
+        ],
+        "rotation": [
+          0.0,
+          -0.10452846,
+          0.0,
+          0.9945219
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          0.4,
+          0.4
+        ],
+        "motion": "dynamic",
+        "mass": 18.0,
+        "friction": 0.6,
+        "restitution": 0.05
+      }
+    },
+    {
+      "name": "Dynamics/Crate_08",
+      "group": "Dynamics",
+      "mesh": "crate.gltf",
+      "primitive": 0,
+      "primitives": [
+        0,
+        1
+      ],
+      "material": "accent_blue",
+      "transform": {
+        "translation": [
+          8.5,
+          0.4,
+          3.5
+        ],
+        "rotation": [
+          0.0,
+          0.40673664,
+          0.0,
+          0.91354546
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "box",
+        "half_extents": [
+          0.4,
+          0.4,
+          0.4
+        ],
+        "motion": "dynamic",
+        "mass": 18.0,
+        "friction": 0.6,
+        "restitution": 0.05
+      }
+    },
+    {
+      "name": "Dynamics/Sphere_01",
+      "group": "Dynamics",
+      "mesh": "sphere_metal.gltf",
+      "primitive": 0,
+      "primitives": [
+        0
+      ],
+      "material": "dark_metal",
+      "transform": {
+        "translation": [
+          2.4,
+          0.25,
+          2.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.5,
+          0.5,
+          0.5
+        ]
+      },
+      "rigid_body": {
+        "type": "sphere",
+        "radius": 0.25,
+        "motion": "dynamic",
+        "mass": 17.017,
+        "friction": 0.45,
+        "restitution": 0.25
+      }
+    },
+    {
+      "name": "Dynamics/Sphere_02",
+      "group": "Dynamics",
+      "mesh": "sphere_stone.gltf",
+      "primitive": 0,
+      "primitives": [
+        0
+      ],
+      "material": "stone_floor",
+      "transform": {
+        "translation": [
+          -2.8,
+          0.35,
+          3.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.7,
+          0.7,
+          0.7
+        ]
+      },
+      "rigid_body": {
+        "type": "sphere",
+        "radius": 0.35,
+        "motion": "dynamic",
+        "mass": 46.695,
+        "friction": 0.45,
+        "restitution": 0.1
+      }
+    },
+    {
+      "name": "Dynamics/Sphere_03",
+      "group": "Dynamics",
+      "mesh": "sphere_metal.gltf",
+      "primitive": 0,
+      "primitives": [
+        0
+      ],
+      "material": "dark_metal",
+      "transform": {
+        "translation": [
+          4.8,
+          0.45,
+          5.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.9,
+          0.9,
+          0.9
+        ]
+      },
+      "rigid_body": {
+        "type": "sphere",
+        "radius": 0.45,
+        "motion": "dynamic",
+        "mass": 99.243,
+        "friction": 0.45,
+        "restitution": 0.25
+      }
+    },
+    {
+      "name": "Dynamics/Sphere_04",
+      "group": "Dynamics",
+      "mesh": "sphere_stone.gltf",
+      "primitive": 0,
+      "primitives": [
+        0
+      ],
+      "material": "stone_floor",
+      "transform": {
+        "translation": [
+          -5.5,
+          0.6,
+          1.8
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.2,
+          1.2,
+          1.2
+        ]
+      },
+      "rigid_body": {
+        "type": "sphere",
+        "radius": 0.6,
+        "motion": "dynamic",
+        "mass": 235.242,
+        "friction": 0.45,
+        "restitution": 0.1
+      }
+    },
+    {
+      "name": "Dynamics/Sphere_05",
+      "group": "Dynamics",
+      "mesh": "sphere_metal.gltf",
+      "primitive": 0,
+      "primitives": [
+        0
+      ],
+      "material": "dark_metal",
+      "transform": {
+        "translation": [
+          7.0,
+          0.5,
+          -2.5
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "rigid_body": {
+        "type": "sphere",
+        "radius": 0.5,
+        "motion": "dynamic",
+        "mass": 136.136,
+        "friction": 0.45,
+        "restitution": 0.25
+      }
+    },
+    {
+      "name": "Dynamics/Sphere_06",
+      "group": "Dynamics",
+      "mesh": "sphere_stone.gltf",
+      "primitive": 0,
+      "primitives": [
+        0
+      ],
+      "material": "stone_floor",
+      "transform": {
+        "translation": [
+          -7.5,
+          0.3,
+          -3.0
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "scale": [
+          0.6,
+          0.6,
+          0.6
+        ]
+      },
+      "rigid_body": {
+        "type": "sphere",
+        "radius": 0.3,
+        "motion": "dynamic",
+        "mass": 29.405,
+        "friction": 0.45,
+        "restitution": 0.1
+      }
+    }
+  ],
+  "lights": [
+    {
+      "name": "Lighting/Sun",
+      "type": "directional",
+      "direction": [
+        0.350544,
+        0.620963,
+        0.701088
+      ],
+      "color": [
+        1.0,
+        0.96,
+        0.9
+      ],
+      "intensity": 3.0,
+      "casts_shadows": true
+    },
+    {
+      "name": "Lighting/Lamp_West",
+      "type": "point",
+      "position": [
+        -8.0,
+        3.6,
+        -17.0
+      ],
+      "color": [
+        1.0,
+        0.55,
+        0.28
+      ],
+      "intensity": 6.0,
+      "range": 6.0,
+      "casts_shadows": false
+    },
+    {
+      "name": "Lighting/Lamp_East",
+      "type": "point",
+      "position": [
+        8.0,
+        3.6,
+        -17.0
+      ],
+      "color": [
+        1.0,
+        0.55,
+        0.28
+      ],
+      "intensity": 6.0,
+      "range": 6.0,
+      "casts_shadows": false
+    }
+  ],
+  "sky": {
+    "mode": "procedural",
+    "zenith_color": [
+      0.18,
+      0.34,
+      0.62
+    ],
+    "horizon_color": [
+      0.72,
+      0.76,
+      0.8
+    ],
+    "sun_disk_color": [
+      1.0,
+      0.86,
+      0.7
+    ],
+    "sun_direction": [
+      0.350544,
+      0.620963,
+      0.701088
+    ]
+  },
+  "cameras": [
+    {
+      "name": "Cameras/Establishing",
+      "position": [
+        0.0,
+        9.0,
+        15.5
+      ],
+      "target": [
+        0.0,
+        1.2,
+        -2.0
+      ],
+      "fov_degrees": 50.0
+    },
+    {
+      "name": "Cameras/Gate",
+      "position": [
+        2.8,
+        1.7,
+        8.0
+      ],
+      "target": [
+        0.0,
+        1.5,
+        20.0
+      ],
+      "fov_degrees": 55.0
+    },
+    {
+      "name": "Cameras/Colonnade",
+      "position": [
+        8.0,
+        1.8,
+        4.0
+      ],
+      "target": [
+        -2.0,
+        2.1,
+        -16.0
+      ],
+      "fov_degrees": 45.0
+    },
+    {
+      "name": "Cameras/Materials",
+      "position": [
+        6.0,
+        2.2,
+        7.0
+      ],
+      "target": [
+        0.5,
+        0.9,
+        1.5
+      ],
+      "fov_degrees": 40.0
+    }
+  ],
+  "spawn": {
+    "position": [
+      0.0,
+      0.05,
+      12.0
+    ],
+    "yaw_degrees": 180.0
+  }
+}

@@ -1,0 +1,45 @@
+#version 450
+
+// Strata software raster clear. One invocation per pixel of the visibility target.
+//
+// Depth starts at the far sentinel and the triangle id at 0. Stats[0..3] are zeroed once, so
+// the next raster dispatch starts from a clean budget. The buffers are plain R32_UINT storage
+// buffers rather than an R32G32_UINT image: the depth and id halves are written by separate
+// dispatches (strata_sw_raster.comp), which works on devices without 64-bit image atomics.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 1, std430) writeonly buffer DepthBuffer {
+    uint depth[];
+} depth_buffer;
+
+layout(set = 0, binding = 2, std430) writeonly buffer IdBuffer {
+    uint triangle[];
+} id_buffer;
+
+layout(set = 0, binding = 3, std430) buffer StatsBuffer {
+    uint stats[];
+} stats_buffer;
+
+layout(push_constant) uniform StrataSwClearPush {
+    uvec4 extent_mode; // width, height, unused, unused
+} pc;
+
+const uint kEmptyDepth = 0xFFFFFFFFu;
+
+void main() {
+    uvec2 position = gl_GlobalInvocationID.xy;
+    if (position.x >= pc.extent_mode.x || position.y >= pc.extent_mode.y) {
+        return;
+    }
+    uint index = position.y * pc.extent_mode.x + position.x;
+    depth_buffer.depth[index] = kEmptyDepth;
+    // atomicMin installs a 1-based triangle id, so the empty value is the largest uint.
+    id_buffer.triangle[index] = kEmptyDepth;
+    if (index == 0u) {
+        stats_buffer.stats[0] = 0u;
+        stats_buffer.stats[1] = 0u;
+        stats_buffer.stats[2] = 0u;
+        stats_buffer.stats[3] = 0u;
+    }
+}

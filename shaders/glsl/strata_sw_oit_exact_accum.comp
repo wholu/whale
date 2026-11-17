@@ -1,0 +1,218 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#if defined(STRATA_SW_OIT_TEXTURED) && STRATA_SW_OIT_TEXTURED
+#extension GL_EXT_nonuniform_qualifier : require
+#endif
+
+// Device-side EXACT-ORDERING OIT accumulation for the opt-in StrataSwPass path.
+//
+// Where the weighted-blended permutation approximates the layer stack with a
+// fixed-point weighted sum, this one keeps every submitted layer: for each covered
+// pixel it appends one fragment record (quantised depth, triangle id, packed RGBA8
+// colour) into a per-pixel fixed-capacity list, so the resolve can sort them and
+// composite back-to-front source-over exactly - the same rule
+// strata_sw_composite_transparent_cpu() applies on the CPU.
+//
+// Submission order is deliberately irrelevant: the list is per pixel and the
+// resolve sorts it, exactly as the CPU oracle sorts its per-pixel lists after every
+// triangle is submitted.
+//
+// Two permutations, identical in every other respect:
+// STRATA_SW_OIT_TEXTURED=0 (shipped default) layer colour = base_color
+// STRATA_SW_OIT_TEXTURED=1 albedo fetch + alpha-mask discard
+// Both share shaders/glsl/include/strata_sw_oit_layer.glsl and the coverage /
+// quantised-depth arithmetic of strata_sw_raster.comp.
+//
+// Compile with the same -I as strata_sw_raster.comp:
+// whale_compile_shader(out "strata_sw_oit_exact_accum.comp" -DSTRATA_SW_OIT_TEXTURED=0)
+//
+// (AVBOIT)
+
+// engine/renderer/strata/StrataSwRaster.cpp (the CPU source-over compositor); no the reference
+// code is included and no resources/ file is read.
+
+#include "strata_sw_oit_exact.glsl"
+#include "strata_sw_oit_layer.glsl"
+
+#if defined(STRATA_SW_OIT_TEXTURED) && STRATA_SW_OIT_TEXTURED
+// The sampled material array, on binding 5 (the weighted permutation puts it on 4
+// because its target buffer owns 3): slot 0 is the 1x1 fallback, slots 1..N the
+// uploaded textures.
+layout(set = 0, binding = 5) uniform sampler2D material_textures[];
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+shared uint group_touched;
+
+float oit_edge_function(vec2 a, vec2 b, vec2 p) {
+    return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+}
+
+bool oit_is_top_left(vec2 a, vec2 b) {
+    vec2 d = b - a;
+    return d.y < 0.0 || (d.y == 0.0 && d.x > 0.0);
+}
+
+bool oit_inside_edge(float edge, vec2 a, vec2 b) {
+    if (edge > 0.0) {
+        return true;
+    }
+    if (edge < 0.0) {
+        return false;
+    }
+    return oit_is_top_left(a, b);
+}
+
+bool oit_inside_edge_signed(float edge, float area, vec2 a, vec2 b) {
+    if (area > 0.0) {
+        return oit_inside_edge(edge, a, b);
+    }
+    return oit_inside_edge(-edge, b, a);
+}
+
+void main() {
+    if (gl_WorkGroupID.x >= pc.extent_mode.w) {
+        return;
+    }
+    uint triangle_index = pc.extent_mode.z + gl_WorkGroupID.x;
+    if (triangle_index >= uint(oit_triangle_buffer.triangles.length())) {
+        return;
+    }
+    if (gl_LocalInvocationIndex == 0u) {
+        group_touched = 0u;
+    }
+    barrier();
+
+    OitExactTriangleRecord triangle = oit_triangle_buffer.triangles[triangle_index];
+    bool cull_backfaces = (pc.params.y & 1u) != 0u && (triangle.meta.z & 1u) == 0u;
+    vec4 clip[3] = {triangle.p0, triangle.p1, triangle.p2};
+    vec2 screen[3];
+    float depth[3];
+    vec2 viewport = vec2(pc.extent_mode.xy);
+    for (uint corner = 0u; corner < 3u; ++corner) {
+        if (!(clip[corner].w > 1.0e-6) || any(isnan(clip[corner])) ||
+            any(isinf(clip[corner]))) {
+            return;
+        }
+        vec2 ndc = clip[corner].xy / clip[corner].w;
+        screen[corner] = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * viewport;
+        depth[corner] = clamp(clip[corner].z / clip[corner].w, 0.0, 1.0);
+    }
+    for (uint corner = 0u; corner < 3u; ++corner) {
+        if (any(isnan(screen[corner])) || any(isinf(screen[corner])) ||
+            any(greaterThan(abs(screen[corner]), vec2(1.0e7)))) {
+            return;
+        }
+    }
+
+    float area = oit_edge_function(screen[0], screen[1], screen[2]);
+    if (area == 0.0 || isnan(area) || isinf(area)) {
+        return;
+    }
+    if (area < 0.0 && cull_backfaces) {
+        return;
+    }
+    float inv_area = 1.0 / area;
+
+    vec4 color = vec4(1.0);
+    OitExactMaterialRecord material;
+    bool has_material = false;
+ // The opaque/transparent split,
+ // ): only a Translucent material becomes a layer. A non-translucent
+ // fragment is the BACKGROUND the resolve composites over, gathered per pixel
+ // below by the same nearest-wins rule the source-over compositor uses.
+    bool background_only = true;
+    if (triangle.meta.w < pc.params.x) {
+        material = oit_material_buffer.materials[triangle.meta.w];
+        background_only = !oit_is_translucent_layer(material);
+ // The background is the material's OWN clamped base colour, read for every
+ // resolved material and masked by the same alpha test a layer uses - which is
+ // what the CPU oracle gathers after its own mask check. An unresolved id
+ // keeps the host default material's white, which the CPU oracle resolves too.
+        color = clamp(material.base_color, vec4(0.0), vec4(1.0));
+        has_material = true;
+    }
+    color = clamp(color, vec4(0.0), vec4(1.0));
+
+    int min_x = max(0, int(floor(min(screen[0].x, min(screen[1].x, screen[2].x)))));
+    int min_y = max(0, int(floor(min(screen[0].y, min(screen[1].y, screen[2].y)))));
+    int max_x = min(int(pc.extent_mode.x) - 1,
+                    int(ceil(max(screen[0].x, max(screen[1].x, screen[2].x)))) - 1);
+    int max_y = min(int(pc.extent_mode.y) - 1,
+                    int(ceil(max(screen[0].y, max(screen[1].y, screen[2].y)))) - 1);
+
+    const uint pixel_count = pc.extent_mode.x * pc.extent_mode.y;
+    if (min_x <= max_x && min_y <= max_y) {
+        uint width = uint(max_x - min_x + 1);
+        uint height = uint(max_y - min_y + 1);
+        uint count = width * height;
+        for (uint i = gl_LocalInvocationIndex; i < count; i += 64u) {
+            ivec2 pixel = ivec2(min_x + int(i % width), min_y + int(i / width));
+            vec2 sample_position = vec2(pixel) + vec2(0.5);
+            float e0 = oit_edge_function(screen[1], screen[2], sample_position);
+            float e1 = oit_edge_function(screen[2], screen[0], sample_position);
+            float e2 = oit_edge_function(screen[0], screen[1], sample_position);
+            if (!oit_inside_edge_signed(e0, area, screen[1], screen[2]) ||
+                !oit_inside_edge_signed(e1, area, screen[2], screen[0]) ||
+                !oit_inside_edge_signed(e2, area, screen[0], screen[1])) {
+                continue;
+            }
+            atomicOr(group_touched, 1u);
+            float z = (e0 * depth[0] + e1 * depth[1] + e2 * depth[2]) * inv_area;
+            uint qdepth = oit_quantise_depth(z);
+
+            vec4 shaded = color;
+#if defined(STRATA_SW_OIT_TEXTURED) && STRATA_SW_OIT_TEXTURED
+            if (has_material) {
+                const float bary[3] = {e0 * inv_area, e1 * inv_area, e2 * inv_area};
+                const float w[3] = {bary[0] / clip[0].w, bary[1] / clip[1].w, bary[2] / clip[2].w};
+                const float wsum = w[0] + w[1] + w[2];
+                vec2 uv = vec2(0.0);
+                if (wsum > 0.0 && !(isnan(wsum) || isinf(wsum))) {
+                    const float lambda[3] = {w[0] / wsum, w[1] / wsum, w[2] / wsum};
+                    uv = triangle.uv0.xy * lambda[0] + triangle.uv1.xy * lambda[1] +
+                         triangle.uv2.xy * lambda[2];
+                }
+                const uint slots = has_material ? pc.params.z : 0u;
+                if (!oit_layer_color(color, uv, material.uv_transform, material.textures,
+                                     material.meta.x, material.base_color.a, material.alpha_cutoff,
+                                     slots, shaded)) {
+                    continue;
+                }
+            }
+#endif
+            const uint pixel_index = uint(pixel.y) * pc.extent_mode.x + uint(pixel.x);
+            if (background_only) {
+ // The nearest opaque fragment is this pixel's background; the key
+ // packs depth and the triangle index, so one atomic decides both the
+ // winner and the tie-break, deterministically, and the resolve reads
+ // the winning material's colour from the table.
+                oit_gather_background_exact(pixel_index, pixel_count,
+                                             oit_pack_exact_key(qdepth, triangle_index));
+                continue;
+            }
+            const uint slot = atomicAdd(io_counters.values[pixel_index], 1u);
+            if (slot < kOitExactCapacity) {
+                const uint base = pixel_index * kOitExactCapacity * kOitExactWords + slot * kOitExactWords;
+                uvec4 packed = uvec4(uvec3(floor(clamp(shaded.rgb, vec3(0.0), vec3(1.0)) * 255.0 + 0.5)),
+                                     uint(floor(clamp(shaded.a, 0.0, 1.0) * 255.0 + 0.5)));
+                io_fragments.values[base + 0u] = qdepth;
+                io_fragments.values[base + 1u] = triangle_index + 1u; // 1-based id
+                io_fragments.values[base + 2u] = packed.r | (packed.g << 8u) | (packed.b << 16u) |
+                                                 (packed.a << 24u);
+            } else {
+                atomicAdd(io_counters.values[pixel_count + 1u], 1u);
+            }
+            atomicAdd(io_counters.values[pixel_count], 1u);
+        }
+    }
+    barrier();
+
+ // The sub-pixel centroid fallback mirrors the CPU oracle's documented rule: a
+ // triangle that covers no pixel centre contributes no composite fragment. There
+ // is no fallback append here, so the group vote only documents that fact.
+    if (group_touched == 0u && gl_LocalInvocationIndex == 0u) {
+ // Nothing appended: this triangle covers no pixel centre.
+    }
+}

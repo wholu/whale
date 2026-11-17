@@ -1,0 +1,16 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Half-resolution volumetric cloud ray march - the DEFAULT permutation.
+//
+// The shared body lives in include/volumetric_cloud_march.glsl with
+// `WHALE_CLOUD_PER_SAMPLE_TRANSMITTANCE` undefined, so this file keeps the
+// pre-permutation source text and the disabled path stays byte-identical. The
+// per-sample permutation (CLOUD_PER_SAMPLE_ATMOSPHERE_TRANSMITTANCE,
+// VolumetricCloud.usf:620-624 and 869-877, switched by
+// `ShouldUsePerSampleAtmosphereTransmittance`, VolumetricCloudRendering.cpp:493-497
+// and 2447) is volumetric_cloud_per_sample.comp.
+
+#include "volumetric_cloud_march.glsl"
+
+void main() { volumetric_cloud_march(gl_GlobalInvocationID); }

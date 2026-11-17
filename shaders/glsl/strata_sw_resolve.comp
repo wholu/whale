@@ -1,0 +1,96 @@
+#version 450
+
+// Strata visibility resolve / debug preview. One invocation per preview pixel.
+//
+// The stored depth is 24-bit NDC z and the id is triangle index + 1. The triangle record is
+// read back by id to recover the cluster and debug colour. Three modes:
+//   0  per-triangle colour
+//   1  per-cluster hash (stable, independent of depth)
+//   2  depth heat (near = orange, far = blue)
+//
+// This is a debug view, not a shading pass: the GBuffer resolve path would evaluate the
+// material at the interpolated attributes instead of writing a colour. The same visibility
+// target is the input for that next stage.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct TriangleRecord {
+    vec4 p0;
+    vec4 p1;
+    vec4 p2;
+    vec4 n0;
+    vec4 n1;
+    vec4 n2;
+    vec4 t0;
+    vec4 t1;
+    vec4 t2;
+    vec4 uv0;
+    vec4 uv1;
+    vec4 uv2;
+    // Previous-frame clip-space positions; reserved for the GBuffer resolve (record stride).
+    vec4 prev_p0;
+    vec4 prev_p1;
+    vec4 prev_p2;
+    uvec4 meta; // x cluster id, y RGB8 colour, z flags, w material id
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer TriangleBuffer {
+    TriangleRecord triangles[];
+} triangle_buffer;
+
+layout(set = 0, binding = 1, std430) readonly buffer DepthBuffer {
+    uint depth[];
+} depth_buffer;
+
+layout(set = 0, binding = 2, std430) readonly buffer IdBuffer {
+    uint triangle[];
+} id_buffer;
+
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D preview_image;
+
+layout(push_constant) uniform StrataSwResolvePush {
+    uvec4 extent_mode; // width, height, mode, unused
+} pc;
+
+const float kDepthMax = 16777215.0;
+
+uint hash_u32(uint value) {
+    value ^= value >> 16u;
+    value *= 0x7feb352du;
+    value ^= value >> 15u;
+    value *= 0x846ca68bu;
+    value ^= value >> 16u;
+    return value;
+}
+
+vec3 cluster_color(uint cluster) {
+    uint h = hash_u32(cluster * 2654435761u + 17u);
+    return vec3(float(h & 255u), float((h >> 8u) & 255u), float((h >> 16u) & 255u)) / 255.0;
+}
+
+void main() {
+    uvec2 position = gl_GlobalInvocationID.xy;
+    if (position.x >= pc.extent_mode.x || position.y >= pc.extent_mode.y) {
+        return;
+    }
+    uint index = position.y * pc.extent_mode.x + position.x;
+    uint triangle_id = id_buffer.triangle[index];
+    vec3 color = vec3(0.018, 0.024, 0.042);
+    if (triangle_id != 0xFFFFFFFFu &&
+        (triangle_id - 1u) < uint(triangle_buffer.triangles.length())) {
+        TriangleRecord record = triangle_buffer.triangles[triangle_id - 1u];
+        float depth = float(depth_buffer.depth[index]) / kDepthMax;
+        if (pc.extent_mode.z == 1u) {
+            color = cluster_color(record.meta.x);
+        } else if (pc.extent_mode.z == 2u) {
+            color = mix(vec3(1.0, 0.28, 0.06), vec3(0.04, 0.22, 0.95), clamp(depth, 0.0, 1.0));
+        } else {
+            color = vec3(float(record.meta.y & 255u), float((record.meta.y >> 8u) & 255u),
+                         float((record.meta.y >> 16u) & 255u)) /
+                    255.0;
+        }
+        // A constant ambient term keeps the preview readable while still showing depth order.
+        color *= 0.55 + 0.45 * (1.0 - clamp(depth, 0.0, 1.0));
+    }
+    imageStore(preview_image, ivec2(position), vec4(color, 1.0));
+}

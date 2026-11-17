@@ -1,0 +1,68 @@
+#version 450
+
+// Bitonic sort of the compact narrow band, so the band's stored order is produced
+// on the GPU instead of by a host sort.
+//
+// One workgroup sorts up to 2048 entries (each two vec4: (x, y, z, signed
+// distance) then (error, normal.xyz, unused)), with each of the 1024 threads
+// handling two elements per pass. The sort key is the same 6-bits-per-axis form
+// the upload path uses (x | y << 6 | z << 12); because z is the most significant
+// field it orders entries exactly like the 21-bits-per-axis CPU key
+// (x | y << 21 | z << 42), so the sorted result matches
+// build_mesh_sdf_narrow_band's order.
+//
+// One (stage, substage) pair per dispatch, with the host serializing the passes
+// with buffer barriers. The earlier shape drove every pair from one dispatch with
+// a barrier inside a dynamically-bounded nested loop; on the software RHI that
+// shape dropped the payload's second vec4 entirely (heads and distances survived
+// bit-exact, every tail read back zero), so ordering and payload must be produced
+// by separate, explicitly ordered passes.
+//
+// `pc.count` must be a power of two. The host pads the live entries to that size
+// with dead entries whose coordinates are the largest the key can express (63),
+// so their key (0x3FFFFF) is strictly above every live key and they sort to the end.
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+// Entry i occupies values[2*i] and values[2*i + 1].
+layout(set = 0, binding = 0, std430) buffer Entries {
+    vec4 values[];
+} io_entries;
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint stage;
+    uint substage;
+} pc;
+
+uint entry_key(uint index) {
+    const vec4 head = io_entries.values[index * 2u];
+    const uvec3 coord = uvec3(head.x, head.y, head.z);
+    return coord.x | (coord.y << 6u) | (coord.z << 12u);
+}
+
+void main() {
+    const uint n = pc.count;
+    for (uint i = gl_GlobalInvocationID.x; i < n; i += 1024u) {
+        const uint j = i ^ pc.substage;
+        if (j > i) {
+            const uint key_a = entry_key(i);
+            const uint key_b = entry_key(j);
+            // Ascending and descending runs alternate per stage, which is what
+            // turns the whole sequence into one sorted list.
+            const bool ascending = (i & pc.stage) == 0u;
+            if ((key_a > key_b) == ascending) {
+                const uint base_i = i * 2u;
+                const uint base_j = j * 2u;
+                const vec4 head_i = io_entries.values[base_i + 0u];
+                const vec4 tail_i = io_entries.values[base_i + 1u];
+                const vec4 head_j = io_entries.values[base_j + 0u];
+                const vec4 tail_j = io_entries.values[base_j + 1u];
+                io_entries.values[base_i + 0u] = head_j;
+                io_entries.values[base_i + 1u] = tail_j;
+                io_entries.values[base_j + 0u] = head_i;
+                io_entries.values[base_j + 1u] = tail_i;
+            }
+        }
+    }
+}

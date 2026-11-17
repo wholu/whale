@@ -1,0 +1,94 @@
+#version 460
+
+// GPU skin cache: bind-pose vertices + per-instance bone palette ->
+// position/normal/tangent cache arrays. One invocation per vertex.
+//
+// The matching CPU reference is evaluate_skin_cpu() in GpuSkinCache.cpp. Keep
+// the weight normalisation, identity fallback, and handedness sign in sync.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct SkinVertex {
+    vec4 position;
+    vec4 normal;
+    vec4 tangent;
+    uvec4 joints;
+    vec4 weights;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer SkinVertices {
+    SkinVertex vertices[];
+};
+layout(set = 0, binding = 1, std430) readonly buffer SkinPalette {
+    mat4 bones[];
+};
+layout(set = 0, binding = 2, std430) writeonly buffer SkinPositions {
+    vec4 positions[];
+};
+layout(set = 0, binding = 3, std430) writeonly buffer SkinNormals {
+    vec4 normals[];
+};
+layout(set = 0, binding = 4, std430) writeonly buffer SkinTangents {
+    vec4 tangents[];
+};
+
+layout(push_constant) uniform Push {
+    uint vertex_offset;
+    uint vertex_count;
+    uint bone_count;
+    uint reserved;
+} pc;
+
+const float kWeightEpsilon = 1.0e-6;
+const float kDirectionEpsilon = 1.0e-8;
+
+vec3 safe_normalize(vec3 value) {
+    float squared = dot(value, value);
+    return squared > kDirectionEpsilon ? value * inversesqrt(squared) : vec3(0.0);
+}
+
+void main() {
+    uint local_index = gl_GlobalInvocationID.x;
+    if (local_index >= pc.vertex_count) {
+        return;
+    }
+    uint vertex_index = pc.vertex_offset + local_index;
+
+    SkinVertex vertex = vertices[vertex_index];
+    vec4 weights = max(vertex.weights, vec4(0.0));
+    float weight_sum = weights.x + weights.y + weights.z + weights.w;
+    float source_handedness = vertex.tangent.w < 0.0 ? -1.0 : 1.0;
+
+    if (weight_sum <= kWeightEpsilon) {
+        positions[vertex_index] = vec4(vertex.position.xyz, 1.0);
+        normals[vertex_index] = vec4(safe_normalize(vertex.normal.xyz), 0.0);
+        tangents[vertex_index] = vec4(safe_normalize(vertex.tangent.xyz), source_handedness);
+        return;
+    }
+
+    vec3 position = vec3(0.0);
+    vec3 normal = vec3(0.0);
+    vec3 tangent = vec3(0.0);
+    float handedness = 0.0;
+
+    for (uint influence = 0u; influence < 4u; ++influence) {
+        float weight = weights[influence];
+        if (weight <= 0.0) {
+            continue;
+        }
+        uint joint = vertex.joints[influence];
+        mat4 bone = joint < pc.bone_count ? bones[joint] : mat4(1.0);
+        mat3 rotation = mat3(bone);
+        position += (bone * vec4(vertex.position.xyz, 1.0)).xyz * weight;
+        normal += (rotation * vertex.normal.xyz) * weight;
+        tangent += (rotation * vertex.tangent.xyz) * weight;
+        handedness += weight * (determinant(rotation) < 0.0 ? -1.0 : 1.0);
+    }
+
+    position /= weight_sum;
+    float handedness_sign = handedness < 0.0 ? -1.0 : 1.0;
+    positions[vertex_index] = vec4(position, 1.0);
+    normals[vertex_index] = vec4(safe_normalize(normal), 0.0);
+    tangents[vertex_index] =
+        vec4(safe_normalize(tangent), source_handedness * handedness_sign);
+}

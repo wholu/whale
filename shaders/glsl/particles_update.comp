@@ -1,0 +1,299 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "particles_common.glsl"
+#include "particle_flow.glsl"
+#include "mesh_sdf.glsl"
+
+// Ember SDF collision helpers, mirrored by ember_sdf_push_out() in
+// engine/ember/src/GpuParticle.cpp.
+vec3 whale_sdf_emitter_origin(EmitterDesc desc) {
+    return vec3(desc.transform[3][0], desc.transform[3][1], desc.transform[3][2]);
+}
+
+float whale_sdf_box_distance(vec3 point, vec3 center, vec3 half_extents) {
+    vec3 q = abs(point - center) - max(half_extents, vec3(0.0));
+    vec3 outside = max(q, vec3(0.0));
+    return length(outside) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+void whale_sdf_push_out(EmitterDesc desc, inout vec3 position, inout vec3 velocity) {
+    float bounce = clamp(desc.restitution, 0.0, 1.0);
+    float keep = 1.0 - clamp(desc.friction, 0.0, 1.0);
+    if (desc.collision_mode == WHALE_COLLISION_SDF_PLANE) {
+        if (position.y < desc.plane_y) {
+            position.y = desc.plane_y;
+            velocity.y = abs(velocity.y) * bounce;
+            velocity.x *= keep;
+            velocity.z *= keep;
+        }
+        return;
+    }
+    vec3 center = whale_sdf_emitter_origin(desc);
+    vec3 half_extents = abs(vec3(desc.extents_x, desc.extents_y, desc.extents_z));
+    if (whale_sdf_box_distance(position, center, half_extents) >= 0.0) {
+        return;
+    }
+    vec3 q = abs(position - center) - half_extents;
+    if (q.x >= q.y && q.x >= q.z) {
+        float sign_x = position.x >= center.x ? 1.0 : -1.0;
+        position.x = center.x + sign_x * half_extents.x;
+        velocity.x = sign_x * abs(velocity.x) * bounce;
+        velocity.y *= keep;
+        velocity.z *= keep;
+    } else if (q.y >= q.z) {
+        float sign_y = position.y >= center.y ? 1.0 : -1.0;
+        position.y = center.y + sign_y * half_extents.y;
+        velocity.y = sign_y * abs(velocity.y) * bounce;
+        velocity.x *= keep;
+        velocity.z *= keep;
+    } else {
+        float sign_z = position.z >= center.z ? 1.0 : -1.0;
+        position.z = center.z + sign_z * half_extents.z;
+        velocity.z = sign_z * abs(velocity.z) * bounce;
+        velocity.x *= keep;
+        velocity.y *= keep;
+    }
+}
+layout(local_size_x = WHALE_PARTICLE_WORKGROUP) in;
+
+layout(set = 0, binding = 0) uniform FrameUniformsBlock { FrameUniforms frame; };
+layout(set = 0, binding = 1) readonly buffer Emitters { EmitterDesc emitters[]; };
+layout(set = 0, binding = 2) buffer StateA { Particle state_a[]; };
+layout(set = 0, binding = 3) buffer StateB { Particle state_b[]; };
+layout(set = 0, binding = 4) writeonly buffer Keys { SortPair keys[]; };
+layout(set = 0, binding = 5) readonly buffer KeysB { SortPair keys_b[]; };
+layout(set = 0, binding = 6) buffer CountersBlock { Counters counters; };
+layout(set = 0, binding = 7) readonly buffer ArgsRead { DrawArgs args_read; };
+layout(set = 0, binding = 8) uniform sampler2D scene_depth;
+layout(set = 0, binding = 9) readonly buffer SpriteListRead { uint sprite_read[]; };
+layout(set = 0, binding = 10) readonly buffer MeshListRead { uint mesh_read[]; };
+layout(set = 0, binding = 11) readonly buffer RibbonListRead { uint ribbon_read[]; };
+layout(set = 0, binding = 12) readonly buffer LightListRead { uint light_read[]; };
+
+layout(push_constant) uniform Push {
+    uint src;
+    uint dst;
+    uint capacity;
+    float dt;
+    vec3 camera;
+    float pad;
+} pc;
+
+float whale_lut_color_channel(EmitterDesc desc, uint channel, float time) {
+    float scaled = clamp(time, 0.0, 1.0) * 31.0;
+    uint index = uint(scaled);
+    uint next = min(index + 1u, 31u);
+    float local = scaled - float(index);
+    return mix(desc.color_lut[index * 4u + channel], desc.color_lut[next * 4u + channel], local);
+}
+
+void main() {
+    uint slot = gl_GlobalInvocationID.x;
+    if (slot >= pc.capacity) {
+        return;
+    }
+
+    Particle p = pc.src == 0u ? state_a[slot] : state_b[slot];
+    if ((p.ids.z & 1u) == 0u) {
+        if (pc.dst == 0u) {
+            state_a[slot] = p;
+        } else {
+            state_b[slot] = p;
+        }
+        return;
+    }
+
+    uint emitter_index = p.ids.y;
+    if (emitter_index >= WHALE_PARTICLE_MAX_EMITTERS) {
+        p.ids.z &= ~1u;
+        atomicAdd(counters.killed, 1u);
+        if (pc.dst == 0u) {
+            state_a[slot] = p;
+        } else {
+            state_b[slot] = p;
+        }
+        return;
+    }
+    EmitterDesc desc = emitters[emitter_index];
+
+    float lifetime = max(1.0e-4, p.velocity_life.w);
+    float age = p.position_age.w + pc.dt;
+    if (!(age < lifetime)) {
+        p.ids.z &= ~1u;
+        atomicAdd(counters.killed, 1u);
+        if (pc.dst == 0u) {
+            state_a[slot] = p;
+        } else {
+            state_b[slot] = p;
+        }
+        return;
+    }
+
+    vec3 velocity = p.velocity_life.xyz;
+    float damping = desc.drag > 0.0 ? exp(-desc.drag * pc.dt) : 1.0;
+    velocity *= damping;
+    velocity += vec3(desc.gravity_x, desc.gravity_y, desc.gravity_z) * pc.dt;
+    // Curl-noise flow: a divergence-free turbulent force advects particles through vortices.
+    // strength 0 skips the field entirely, keeping the pre-flow integration identical.
+    if (desc.flow_strength > 0.0) {
+        const float flow_seed = float(desc.seed_lo & 0xFFFFu);
+        velocity += particle_curl_noise(p.position_age.xyz, 0.0, desc.flow_scale, flow_seed) *
+                    (desc.flow_strength * pc.dt);
+    }
+    vec3 previous_position = p.position_age.xyz;
+    vec3 position = previous_position + velocity * pc.dt;
+
+    if (desc.collision_mode == WHALE_COLLISION_PLANE_KILL ||
+        desc.collision_mode == WHALE_COLLISION_PLANE_BOUNCE) {
+        if (position.y < desc.plane_y) {
+            if (desc.collision_mode == WHALE_COLLISION_PLANE_KILL) {
+                p.ids.z &= ~1u;
+                atomicAdd(counters.killed, 1u);
+                if (pc.dst == 0u) {
+                    state_a[slot] = p;
+                } else {
+                    state_b[slot] = p;
+                }
+                return;
+            }
+            position.y = desc.plane_y;
+            velocity.y = abs(velocity.y) * clamp(desc.restitution, 0.0, 1.0);
+            float keep = 1.0 - clamp(desc.friction, 0.0, 1.0);
+            velocity.x *= keep;
+            velocity.z *= keep;
+        }
+    }
+
+    if (desc.collision_mode == WHALE_COLLISION_DEPTH_KILL ||
+        desc.collision_mode == WHALE_COLLISION_DEPTH_BOUNCE) {
+        vec4 clip = frame.projection * (frame.view * vec4(position, 1.0));
+        if (clip.w > 1.0e-5) {
+            vec2 ndc = clip.xy / clip.w;
+            vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if (uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0) {
+                float raw = textureLod(scene_depth, uv, 0.0).r;
+                float surface = whale_linear_depth(raw, frame.near_far.x, frame.near_far.y);
+                if (surface > 0.0 && clip.w > surface) {
+                    if (desc.collision_mode == WHALE_COLLISION_DEPTH_KILL) {
+                        p.ids.z &= ~1u;
+                        atomicAdd(counters.killed, 1u);
+                        if (pc.dst == 0u) {
+                            state_a[slot] = p;
+                        } else {
+                            state_b[slot] = p;
+                        }
+                        return;
+                    }
+                    vec3 to_particle = normalize(position - frame.camera.xyz);
+                    position -= to_particle * (clip.w - surface);
+                    float vn = dot(velocity, to_particle);
+                    velocity -= to_particle * ((1.0 + clamp(desc.restitution, 0.0, 1.0)) * vn);
+                    float keep = 1.0 - clamp(desc.friction, 0.0, 1.0);
+                    vec3 normal_part = to_particle * dot(velocity, to_particle);
+                    velocity = normal_part + (velocity - normal_part) * keep;
+                }
+            }
+        }
+    }
+
+    if (desc.collision_mode == WHALE_COLLISION_SDF_PLANE ||
+        desc.collision_mode == WHALE_COLLISION_SDF_BOX) {
+        whale_sdf_push_out(desc, position, velocity);
+    }
+
+    // Voxel mesh SDF push-out. The volume descriptor is indexed by the
+    // particle's emitter id; transform, restitution and friction come from the
+    // emitter block so the response matches the CPU reference exactly.
+    if (desc.collision_mode == WHALE_COLLISION_SDF_MESH) {
+        whale_mesh_sdf_push(p.ids.y, desc.transform, position, velocity, desc.restitution,
+                          desc.friction);
+    }
+
+    // Near-plane guard. A particle at or behind the camera plane is killed; a particle
+    // in front of the camera but inside the near plane is pushed out to the near plane and
+    // loses its inward normal velocity. Killing the in-front case would delete particles the
+    // camera merely brushed past; clamping keeps the simulation camera-independent without
+    // letting a sprite tunnel through the projection.
+    vec4 near_clip = frame.projection * (frame.view * vec4(position, 1.0));
+    vec3 forward = -normalize(frame.view[2].xyz);
+    if (near_clip.w <= 0.0) {
+        // Sub-frame CCD: if the particle started safely in front of the camera,
+        // sweep its motion to the near plane instead of killing it. Matches the
+        // CPU reference's near_clamped path.
+        vec4 previous_clip = frame.projection * (frame.view * vec4(previous_position, 1.0));
+        if (previous_clip.w > frame.near_far.x) {
+            float denominator = previous_clip.w - near_clip.w;
+            float t = clamp((previous_clip.w - frame.near_far.x) / denominator, 0.0, 1.0);
+            position = mix(previous_position, position, t);
+            float inward = dot(velocity, forward);
+            if (inward < 0.0) {
+                velocity -= forward * inward;
+            }
+        } else {
+            p.ids.z &= ~1u;
+            atomicAdd(counters.killed, 1u);
+            if (pc.dst == 0u) {
+                state_a[slot] = p;
+            } else {
+                state_b[slot] = p;
+            }
+            return;
+        }
+    } else if (near_clip.w < frame.near_far.x) {
+        position += forward * (frame.near_far.x - near_clip.w);
+        float inward = dot(velocity, forward);
+        if (inward < 0.0) {
+            velocity -= forward * inward;
+        }
+    }
+
+    if (any(isnan(position)) || any(isinf(position)) || any(isnan(velocity)) || any(isinf(velocity))) {
+        p.ids.z &= ~1u;
+        atomicAdd(counters.killed, 1u);
+        if (pc.dst == 0u) {
+            state_a[slot] = p;
+        } else {
+            state_b[slot] = p;
+        }
+        return;
+    }
+
+    float life = clamp(age / lifetime, 0.0, 1.0);
+    float size_base = uintBitsToFloat(p.ids.w);
+    if (!(size_base >= 0.0)) {
+        size_base = 0.0;
+    }
+
+    p.position_age = vec4(position, age);
+    p.velocity_life = vec4(velocity, lifetime);
+    p.params = vec4(size_base * whale_lut(desc.size_lut, life),
+                    p.params.y + p.params.z * pc.dt, p.params.z, p.params.w);
+    p.color = vec4(whale_lut_color_channel(desc, 0u, life) * desc.tint_r,
+                   whale_lut_color_channel(desc, 1u, life) * desc.tint_g,
+                   whale_lut_color_channel(desc, 2u, life) * desc.tint_b,
+                   whale_lut_color_channel(desc, 3u, life) * desc.tint_a);
+
+    float distance = length(position - pc.camera);
+    if (desc.cull_distance > 0.0 && distance > desc.cull_distance) {
+        p.ids.z &= ~1u;
+        atomicAdd(counters.killed, 1u);
+        if (pc.dst == 0u) {
+            state_a[slot] = p;
+        } else {
+            state_b[slot] = p;
+        }
+        return;
+    }
+
+    if (pc.dst == 0u) {
+        state_a[slot] = p;
+    } else {
+        state_b[slot] = p;
+    }
+
+    uint dense = atomicAdd(counters.alive, 1u);
+    if (dense < 524288u) {
+        keys[dense] = SortPair(whale_depth_key(distance), slot);
+    }
+}

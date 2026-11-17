@@ -1,0 +1,21 @@
+#version 450
+
+// HLOD group merge: transforms each source vertex position into world space on
+// the GPU. The CPU still assembles indices/submeshes and transforms normals,
+// but the O(vertices) matrix work is done here. One invocation per vertex.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer Positions { vec4 positions[]; };
+layout(std430, binding = 1) readonly buffer Transforms { mat4 transforms[]; };
+layout(std430, binding = 2) readonly buffer SourceIndex { uint sources[]; };
+
+layout(push_constant) uniform Params { uint vertex_count; };
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= vertex_count) {
+        return;
+    }
+    positions[index] = transforms[sources[index]] * positions[index];
+}

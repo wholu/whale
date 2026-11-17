@@ -1,0 +1,28 @@
+{
+  "package": "m16-texture-test",
+  "platform": "windows",
+  "profile": "test",
+  "assets": [
+    {
+      "name": "checker_rgba",
+      "type": "texture",
+      "source": "checker.png",
+      "format": "rgba8"
+    },
+    {
+      "name": "gradient_bc7",
+      "type": "texture",
+      "source": "gradient.png",
+      "format": "bc7",
+      "alpha": "straight"
+    },
+    {
+      "name": "normal_bc5",
+      "type": "texture",
+      "source": "normal.png",
+      "format": "bc5",
+      "normal_map": true,
+      "srgb": false
+    }
+  ]
+}

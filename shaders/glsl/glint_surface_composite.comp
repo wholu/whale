@@ -1,0 +1,132 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Glint L2 composite and debug views.
+//
+// Normal mode adds the denoised half-resolution reflection to the deferred lit image with a
+// Schlick Fresnel weight and a roughness fade. Only the specular term changes; diffuse GI is still
+// the L1 probe field. Debug mode 1..4 replaces the image with the card, page, radiosity or
+// reflection view selected by `--glint-surface-debug`.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// This is the one shader that reads the surface radiance into the image, so it is the one place the
+// second-bounce radiosity can be added. The opt-in also declares set 0 binding 17.
+#define GLINT_SURFACE_BOUNCE2_TOTAL 1
+#include "glint_surface.glsl"
+
+layout(set = 0, binding = 11) uniform sampler2D lit_tex;
+layout(set = 0, binding = 12) uniform sampler2D reflection_tex;
+layout(set = 0, binding = 13) uniform sampler2D depth_tex;
+layout(set = 0, binding = 14) uniform sampler2D material_tex;
+layout(set = 0, binding = 15) uniform sampler2D normal_tex;
+layout(set = 0, binding = 16, rgba16f) uniform writeonly image2D out_color;
+
+vec3 world_from_depth(vec2 uv, float depth) {
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 world = sp.inverse_view_projection * clip;
+    return world.xyz / max(world.w, 1.0e-6);
+}
+
+vec3 debug_color(uint card) {
+    float hue = float(card) * 0.61803398875;
+    return clamp(vec3(0.5 + 0.5 * cos(6.2831853 * (hue + vec3(0.0, 0.33, 0.67)))), vec3(0.0),
+                 vec3(1.0));
+}
+
+vec3 heat(float value) {
+    float t = clamp(value, 0.0, 4.0) * 0.25;
+    return vec3(clamp(4.0 * t - 1.5, 0.0, 1.0), clamp(2.0 - abs(4.0 * t - 2.0), 0.0, 1.0),
+                clamp(3.0 - 4.0 * t, 0.0, 1.0));
+}
+
+void main() {
+    ivec2 size = ivec2(sp.viewport.xy);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= size.x || pixel.y >= size.y) {
+        return;
+    }
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    vec3 lit = textureLod(lit_tex, uv, 0.0).rgb;
+    float depth = texelFetch(depth_tex, pixel, 0).r;
+    if (depth >= 0.9999) {
+        imageStore(out_color, pixel, vec4(lit, 1.0));
+        return;
+    }
+    vec3 world_position = world_from_depth(uv, depth);
+    vec3 world_normal = normalize(texelFetch(normal_tex, pixel, 0).xyz);
+    float roughness = texelFetch(material_tex, pixel, 0).r;
+    uint debug = sp.counts.z;
+
+    uint card;
+    vec2 card_uv;
+    float card_depth;
+    bool has_card = glint_find_card(world_position, world_normal, card, card_uv, card_depth);
+
+    if (debug == 1u) {
+        if (!has_card) {
+            imageStore(out_color, pixel, vec4(lit * 0.15, 1.0));
+            return;
+        }
+        imageStore(out_color, pixel, vec4(debug_color(card), 1.0));
+        return;
+    }
+    if (debug == 2u) {
+        if (!has_card) {
+            imageStore(out_color, pixel, vec4(lit * 0.15, 1.0));
+            return;
+        }
+        uint physical = glint_page_physical(card);
+        float level = float(glint_page_level(card));
+        vec3 color = level < 0.5 ? debug_color(physical) : vec3(1.0, 0.2, 0.2);
+        imageStore(out_color, pixel, vec4(color, 1.0));
+        return;
+    }
+    if (debug == 3u) {
+        if (!has_card) {
+            imageStore(out_color, pixel, vec4(lit * 0.15, 1.0));
+            return;
+        }
+        vec3 irradiance = glint_sample_indirect_total(card, card_uv);
+        imageStore(out_color, pixel, vec4(heat(length(irradiance)), 1.0));
+        return;
+    }
+    if (debug == 4u) {
+        vec4 reflection = textureLod(reflection_tex, uv, 0.0);
+        imageStore(out_color, pixel, vec4(reflection.rgb, 1.0));
+        return;
+    }
+    if (debug == 5u) {
+        if (!has_card) {
+            imageStore(out_color, pixel, vec4(lit * 0.15, 1.0));
+            return;
+        }
+        // --glint-denoise-debug: history confidence (white = converged, red = reset/young) over
+        // the denoised radiosity. This is the filter's own state, not the lit image.
+        float confidence = glint_indirect_confidence(card, uint(card_uv.x * float(GLINT_SURFACE_INDIRECT)),
+                                                     uint(card_uv.y * float(GLINT_SURFACE_INDIRECT)));
+        vec3 irradiance = glint_sample_indirect_total(card, card_uv);
+        vec3 tint = mix(vec3(1.0, 0.15, 0.1), vec3(1.0), confidence);
+        imageStore(out_color, pixel, vec4(heat(length(irradiance)) * tint, 1.0));
+        return;
+    }
+
+    vec4 reflection = textureLod(reflection_tex, uv, 0.0);
+    if (reflection.a <= 1.0e-4) {
+        imageStore(out_color, pixel, vec4(lit, 1.0));
+        return;
+    }
+    vec3 to_camera = normalize(sp.camera_position.xyz - world_position);
+    float no_v = max(dot(world_normal, to_camera), 0.0);
+    float fresnel = 0.04 + 0.96 * pow(1.0 - no_v, 5.0);
+    float fade = 1.0 - smoothstep(0.3, max(sp.misc.z, 1.0e-3), roughness);
+    float weight = fresnel * fade * sp.misc.y * reflection.a;
+    vec3 color = lit + reflection.rgb * weight;
+    imageStore(out_color, pixel, vec4(clamp(color, vec3(0.0), vec3(64.0)), 1.0));
+}
+
+
+
+
+
+

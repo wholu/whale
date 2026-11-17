@@ -1,0 +1,24 @@
+#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+
+// Guarded bindless sampling test. One dispatch samples one slot of a partially-bound sampled
+// image array and writes the texel to a host-visible buffer. `index >= capacity` exercises the
+// shader-side fallback to the reserved slot 0.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D material_textures[];
+
+layout(set = 1, binding = 0, std430) writeonly buffer OutputColor {
+    vec4 color;
+} output_color;
+
+layout(push_constant) uniform PushConstants {
+    uint index;
+    uint capacity;
+} pc;
+
+void main() {
+    uint slot = pc.index < pc.capacity ? pc.index : 0u;
+    output_color.color = texture(material_textures[nonuniformEXT(slot)], vec2(0.5, 0.5));
+}

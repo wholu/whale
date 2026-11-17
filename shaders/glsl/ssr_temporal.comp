@@ -1,0 +1,208 @@
+#version 450
+
+// R3.5 screen-space reflection temporal accumulator.
+//
+// The trace pass writes a fresh half-resolution stochastic sample every frame. This pass
+// reprojects the previous history with the GBuffer velocity, rejects disoccluded / off-screen /
+// material-changed history, clamps it to the current 3x3 trace colour box, and blends it with the
+// current sample using a confidence-weighted alpha. It mirrors
+// renderer::ssr_temporal_accumulate() in engine/renderer/src/ScreenSpace.cpp.
+//
+// History layout (half resolution, RGBA16F):
+//   rgb = accumulated reflection colour
+//   a   = accumulated hit confidence in [0, 1]
+//
+// The history surface test uses the current-frame GBuffer sampled at the reprojected UV. For a
+// static surface that equals the previous surface; for newly exposed pixels it does not.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform SsrTemporalParams {
+    vec4 viewport; // xy = full size, zw = half size
+    vec4 params0;  // x = history alpha, y = clamp scale, z = depth threshold, w = normal threshold
+    vec4 params1;  // x = roughness threshold, y = max velocity, z = reset, w = roughness boost
+    vec4 params2;  // x = near, y = far, z = has normals, w = has material
+    vec4 params3;  // x = max roughness, y = material roughness, z = normals encoded
+} p;
+
+layout(set = 0, binding = 1) uniform sampler2D trace_tex;
+layout(set = 0, binding = 2) uniform sampler2D history_tex;
+layout(set = 0, binding = 3) uniform sampler2D depth_tex;
+layout(set = 0, binding = 4) uniform sampler2D velocity_tex;
+layout(set = 0, binding = 5) uniform sampler2D normal_tex;
+layout(set = 0, binding = 6) uniform sampler2D material_tex;
+layout(rgba16f, set = 0, binding = 7) uniform writeonly image2D out_history;
+// Persistent history for the next frame in the ring. An accepted frame writes the blended value
+// here (plus the resolve input); a miss writes confidence 0 to out_history but keeps the
+// reprojected history here, so a later hit does not restart accumulation. This is the only place
+// the two outputs differ.
+layout(rgba16f, set = 0, binding = 8) uniform writeonly image2D out_persistent;
+
+void store_both(ivec2 pixel, vec4 value) {
+    imageStore(out_history, pixel, value);
+    imageStore(out_persistent, pixel, value);
+}
+
+float linearize_depth(float depth) {
+    float near_plane = max(p.params2.x, 1.0e-4);
+    float far_plane = max(p.params2.y, near_plane + 1.0e-4);
+    return (near_plane * far_plane) /
+           (far_plane - clamp(depth, 0.0, 1.0) * (far_plane - near_plane));
+}
+
+vec3 load_normal(ivec2 pixel) {
+    if (p.params2.z < 0.5) {
+        return vec3(0.0, 0.0, 1.0);
+    }
+    vec4 value = texelFetch(normal_tex, pixel, 0);
+    vec3 world = p.params3.z > 0.5 ? value.xyz * 2.0 - 1.0 : value.xyz;
+    // GLSL normalize(0) is undefined (usually NaN), while the CPU mirror returns (0,0,0). A NaN
+    // would defeat the normal-dot rejection because every comparison with NaN is false.
+    float squared = dot(world, world);
+    if (!(squared > 1.0e-12) || isnan(squared) || isinf(squared)) {
+        return vec3(0.0);
+    }
+    return world * inversesqrt(squared);
+}
+
+float load_roughness(ivec2 pixel) {
+    if (p.params2.w < 0.5) {
+        return clamp(p.params3.y, 0.0, 1.0);
+    }
+    return clamp(texelFetch(material_tex, pixel, 0).r, 0.0, 1.0);
+}
+
+vec3 clamp_color(vec3 value, vec3 minimum, vec3 maximum) {
+    return clamp(value, minimum, maximum);
+}
+
+void main() {
+    ivec2 half_size = ivec2(p.viewport.zw);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= half_size.x || pixel.y >= half_size.y) {
+        return;
+    }
+
+    vec2 full_size = p.viewport.xy;
+    vec4 current = texelFetch(trace_tex, pixel, 0);
+    ivec2 full_pixel = clamp(pixel * 2 + ivec2(1, 1), ivec2(0, 0), ivec2(full_size) - ivec2(1, 1));
+    float current_depth = texelFetch(depth_tex, full_pixel, 0).r;
+
+    // Reset and sky pixels never consume history. Keep the output exactly equal to the trace.
+    if (p.params1.z > 0.5 || !(current_depth >= 0.0) || current_depth >= 0.999999) {
+        store_both(pixel, current);
+        return;
+    }
+
+    vec2 velocity = texelFetch(velocity_tex, full_pixel, 0).rg;
+    vec2 uv = (vec2(full_pixel) + 0.5) / full_size;
+    vec2 previous_uv = uv - velocity;
+    bool on_screen = all(greaterThanEqual(previous_uv, vec2(0.0))) &&
+                     all(lessThanEqual(previous_uv, vec2(1.0)));
+    if (!on_screen) {
+        store_both(pixel, current);
+        return;
+    }
+    if (any(isnan(velocity)) || any(isinf(velocity)) ||
+        length(velocity) > max(p.params1.y, 0.0)) {
+        store_both(pixel, current);
+        return;
+    }
+
+    ivec2 previous_full_pixel =
+        clamp(ivec2(previous_uv * full_size), ivec2(0, 0), ivec2(full_size) - ivec2(1, 1));
+    float previous_depth = texelFetch(depth_tex, previous_full_pixel, 0).r;
+    float current_linear = linearize_depth(current_depth);
+    float previous_linear = linearize_depth(previous_depth);
+    float relative_depth =
+        abs(current_linear - previous_linear) / max(abs(current_linear), 1.0e-4);
+    if (relative_depth > max(p.params0.z, 0.0)) {
+        store_both(pixel, current);
+        return;
+    }
+
+    vec3 current_normal = load_normal(full_pixel);
+    vec3 previous_normal = load_normal(previous_full_pixel);
+    // load_normal returns zero for a zero/near-zero/NaN normal. Reject it explicitly: with a
+    // non-positive normal threshold dot(0, previous) = 0 would otherwise pass, while the CPU
+    // oracle rejects it unconditionally.
+    if (!(dot(current_normal, current_normal) > 0.5) ||
+        !(dot(previous_normal, previous_normal) > 0.5)) {
+        store_both(pixel, current);
+        return;
+    }
+    if (dot(current_normal, previous_normal) < p.params0.w) {
+        store_both(pixel, current);
+        return;
+    }
+
+    float current_roughness = load_roughness(full_pixel);
+    float previous_roughness = load_roughness(previous_full_pixel);
+    if (abs(current_roughness - previous_roughness) > max(p.params1.x, 0.0)) {
+        store_both(pixel, current);
+        return;
+    }
+
+    ivec2 previous_pixel =
+        clamp(ivec2(previous_uv * half_size), ivec2(0, 0), half_size - ivec2(1, 1));
+    vec4 history = texelFetch(history_tex, previous_pixel, 0);
+    if (!(history.a > 0.0)) {
+        store_both(pixel, current);
+        return;
+    }
+
+    // 3x3 colour box over the current stochastic trace. Misses (confidence 0) are excluded so
+    // their IBL fallback colour cannot widen the box.
+    vec3 box_min = current.rgb;
+    vec3 box_max = current.rgb;
+    bool any = false;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 tap = clamp(pixel + ivec2(x, y), ivec2(0, 0), half_size - ivec2(1, 1));
+            vec4 sample_value = texelFetch(trace_tex, tap, 0);
+            if (!(sample_value.a > 0.0)) {
+                continue;
+            }
+            if (!any) {
+                box_min = sample_value.rgb;
+                box_max = sample_value.rgb;
+                any = true;
+            } else {
+                box_min = min(box_min, sample_value.rgb);
+                box_max = max(box_max, sample_value.rgb);
+            }
+        }
+    }
+
+    // A miss carries the IBL fallback (or black) with confidence 0, not a reflection sample. Do
+    // not credit it with history confidence or blend it over the already-lit scene; the composite
+    // uses alpha as its blend weight.
+    if (!any || !(current.a > 0.0)) {
+        // The resolve input is a miss (confidence 0), but the persistent history keeps the last
+        // valid reprojected sample so a later hit can still accumulate from it.
+        imageStore(out_history, pixel, vec4(current.rgb, 0.0));
+        imageStore(out_persistent, pixel, history);
+        return;
+    }
+
+    vec3 centre = (box_min + box_max) * 0.5;
+    float scale = max(p.params0.y, 0.0);
+    vec3 minimum = centre + (box_min - centre) * scale;
+    vec3 maximum = centre + (box_max - centre) * scale;
+    vec3 clamped = clamp_color(history.rgb, minimum, maximum);
+
+    float roughness = clamp(current_roughness / max(p.params3.x, 1.0e-3), 0.0, 1.0);
+    float alpha = clamp(p.params0.x + p.params1.w * roughness, 0.0, 0.98);
+    float history_weight = alpha * clamp(history.a, 0.0, 1.0);
+    float current_confidence = clamp(current.a, 0.0, 1.0);
+    float denominator = current_confidence + history_weight;
+    if (!(denominator > 1.0e-5)) {
+        store_both(pixel, current);
+        return;
+    }
+
+    vec4 result;
+    result.rgb = (current.rgb * current_confidence + clamped * history_weight) / denominator;
+    result.a = clamp(current_confidence + history_weight * (1.0 - current_confidence), 0.0, 1.0);
+    store_both(pixel, result);
+}

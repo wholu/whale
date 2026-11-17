@@ -1,0 +1,27 @@
+[package]
+name = "whale-physics-net"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Deterministic physics core and authoritative game-server netcode scaffold for whale"
+license-file = "../../LICENSE"
+publish = false
+
+[lib]
+name = "whale_physics_net"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Opt-in Rapier backend. rapier2d 0.36.1 (+ nalgebra/parry2d/...) is present in the
+# offline registry cache. Disabled by default so `cargo test` stays zero-dependency
+# and fast on weak machines; enable with `--features rapier` to build the wrapper.
+rapier = ["dep:rapier2d"]
+
+[dependencies]
+rapier2d = { version = "0.36", default-features = false, features = ["dim2", "f32", "std", "enhanced-determinism"], optional = true }
+
+# Standalone workspace root: keeps this scaffold independent of the repo root
+# Cargo.toml (which is intentionally left untouched) and avoids building the
+# rest of the workspace on a weak machine.
+[workspace]

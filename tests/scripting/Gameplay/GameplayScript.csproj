@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Two builds of this assembly (A and B) are produced at build time. They have
+    the same assembly name but different AssemblyVersion values and behaviour,
+    so the reload test can prove that a fresh collectible ALC replaced the old
+    generation while the entity and transform state stayed in the scene.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>GameplayScript</AssemblyName>
+    <RootNamespace>GameplayScript</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateRuntimeConfigurationFiles>false</GenerateRuntimeConfigurationFiles>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <Deterministic>true</Deterministic>
+    <DebugType>portable</DebugType>
+    <AssemblyVersion Condition="'$(GameplayVariant)' == 'B'">2.0.0.0</AssemblyVersion>
+    <FileVersion Condition="'$(GameplayVariant)' == 'B'">2.0.0.0</FileVersion>
+    <Version Condition="'$(GameplayVariant)' == 'B'">2.0.0</Version>
+    <DefineConstants Condition="'$(GameplayVariant)' == 'B'">$(DefineConstants);SCRIPT_VARIANT_B</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="Whale.Gameplay">
+      <HintPath>$(WhaleGameplayDir)/Whale.Gameplay.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>

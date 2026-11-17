@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "particles_common.glsl"
+
+layout(local_size_x = WHALE_PARTICLE_WORKGROUP) in;
+
+layout(set = 0, binding = 4) writeonly buffer Keys { SortPair keys[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index < pc.count) {
+        keys[index] = SortPair(0xFFFFFFFFu, 0u);
+    }
+}

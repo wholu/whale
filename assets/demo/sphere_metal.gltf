@@ -1,0 +1,162 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "whale M14 procedural demo asset generator",
+    "extras": {
+      "license": "CC0-1.0",
+      "provenance": "original procedural work, generated, no third-party source",
+      "seed": 1407
+    }
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "sphere_metal",
+      "mesh": 0
+    }
+  ],
+  "meshes": [
+    {
+      "name": "sphere_metal",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2,
+            "TANGENT": 3
+          },
+          "indices": 4,
+          "material": 0,
+          "mode": 4
+        }
+      ]
+    }
+  ],
+  "materials": [
+    {
+      "name": "dark_metal",
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "baseColorTexture": {
+          "index": 0
+        },
+        "metallicFactor": 0.92,
+        "roughnessFactor": 0.32
+      },
+      "doubleSided": false
+    }
+  ],
+  "textures": [
+    {
+      "sampler": 0,
+      "source": 0
+    }
+  ],
+  "samplers": [
+    {
+      "magFilter": 9729,
+      "minFilter": 9987,
+      "wrapS": 10497,
+      "wrapT": 10497
+    }
+  ],
+  "images": [
+    {
+      "uri": "dark_metal.png",
+      "mimeType": "image/png"
+    }
+  ],
+  "buffers": [
+    {
+      "uri": "sphere_metal.bin",
+      "byteLength": 152112
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 25740,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 25740,
+      "byteLength": 25740,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 51480,
+      "byteLength": 17160,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 68640,
+      "byteLength": 34320,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 102960,
+      "byteLength": 49152,
+      "target": 34963
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 2145,
+      "type": "VEC3",
+      "min": [
+        -0.5,
+        -0.5,
+        -0.5
+      ],
+      "max": [
+        0.5,
+        0.5,
+        0.5
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 2145,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 2145,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5126,
+      "count": 2145,
+      "type": "VEC4"
+    },
+    {
+      "bufferView": 4,
+      "componentType": 5125,
+      "count": 12288,
+      "type": "SCALAR"
+    }
+  ]
+}

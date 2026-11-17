@@ -1,0 +1,67 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// CPU/GPU parity probe for the extended material lobes. The shipping lobe.glsl and brdf.glsl are
+// included directly, so this exercises the same code the forward and deferred renderers compile.
+//
+// Each case is a std430 record of nine vec4s:
+//   [0] albedo rgb + roughness          [1] F0 rgb + metallic
+//   [2] normal xyz + anisotropy         [3] view xyz + sheen weight
+//   [4] light xyz + clearcoat weight    [5] tangent xyz + transmission weight
+//   [6] coat normal xyz + coat rough    [7] sheen tint rgb + sheen rough
+//   [8] coat normal blend, transmission IOR, clearcoat IOR, reserved
+// The clearcoat IOR uses the same lobe_clearcoat_f0() conversion as pbr.frag; 0 is the
+// "not authored" sentinel that keeps the exact dielectric default 0.04.
+// One vec4 (result rgb + 1) is written per case.
+
+#define LOBE_PARITY_CASE_FLOATS 36u
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Cases {
+    vec4 values[];
+} in_cases;
+
+layout(set = 0, binding = 1, std430) writeonly buffer Results {
+    vec4 values[];
+} out_results;
+
+layout(push_constant) uniform Params {
+    uint case_count;
+} params;
+
+#include "lobe.glsl"
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= params.case_count) {
+        return;
+    }
+    uint base = index * (LOBE_PARITY_CASE_FLOATS / 4u);
+    vec4 c0 = in_cases.values[base + 0u];
+    vec4 c1 = in_cases.values[base + 1u];
+    vec4 c2 = in_cases.values[base + 2u];
+    vec4 c3 = in_cases.values[base + 3u];
+    vec4 c4 = in_cases.values[base + 4u];
+    vec4 c5 = in_cases.values[base + 5u];
+    vec4 c6 = in_cases.values[base + 6u];
+    vec4 c7 = in_cases.values[base + 7u];
+    vec4 c8 = in_cases.values[base + 8u];
+
+    MaterialLobes lobes;
+    lobes.clearcoat = c4.a;
+    lobes.clearcoat_roughness = c6.a;
+    lobes.clearcoat_f0 = lobe_clearcoat_f0(c8.z);
+    lobes.coat_normal = c6.xyz;
+    lobes.coat_normal_blend = c8.x;
+    lobes.sheen = c3.a;
+    lobes.sheen_tint = c7.rgb;
+    lobes.sheen_roughness = c7.a;
+    lobes.anisotropy = c2.a;
+    lobes.transmission = c5.a;
+    lobes.transmission_ior = c8.y;
+
+    vec3 result = evaluate_brdf_lobes(c2.xyz, c3.xyz, c4.xyz, c0.rgb, c1.rgb, c1.a, c0.a,
+                                      c5.xyz, lobes);
+    out_results.values[index] = vec4(result, 1.0);
+}

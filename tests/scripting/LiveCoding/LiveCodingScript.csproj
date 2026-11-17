@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    E8 live-coding fixture. The test copies this project into the build tree,
+    writes a Behaviour.cs variant, and asks the editor LiveCodingService to run
+    `dotnet build`. Two variants prove edit -> compile -> ALC swap while the
+    native entity survives.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>LiveCodingScript</AssemblyName>
+    <RootNamespace>LiveCodingScript</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateRuntimeConfigurationFiles>false</GenerateRuntimeConfigurationFiles>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <Deterministic>true</Deterministic>
+    <DebugType>portable</DebugType>
+    <Optimize>false</Optimize>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="Whale.Gameplay">
+      <HintPath>$(WhaleGameplayDir)/Whale.Gameplay.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>

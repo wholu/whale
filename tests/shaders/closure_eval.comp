@@ -1,0 +1,47 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// CPU/GPU parity probe for the Lamina closure form. Each material is evaluated twice (full mask
+// and 0.35 mask) with a fixed view. Six vec4s are written per case:
+//   diffuse.rgb + coverage, f0.rgb + roughness, emissive.rgb + metallic,
+//   transmission + clearcoat + weight_sum + coat_attenuation,
+//   four effective closure weights, aggregate normal.xyz + closure count.
+// The test compares these against material::evaluate_closure_material().
+
+#define LAYERED_SET 0
+#define LAYERED_BINDING 0
+#include "layered.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint material_count;
+} params;
+
+layout(set = 0, binding = 1, std430) writeonly buffer Results {
+    vec4 values[];
+} out_results;
+
+void main() {
+    uint case_index = gl_GlobalInvocationID.x;
+    if (case_index >= params.material_count * 2u) {
+        return;
+    }
+    uint variant = case_index % 2u;
+    uint id = case_index / 2u + 1u;
+    float mask = variant == 0u ? 1.0 : 0.35;
+
+    vec3 geometric_normal = vec3(0.0, 1.0, 0.0);
+    vec3 view = normalize(vec3(0.6, 0.8, 0.0));
+    ClosureStack stack = layered_closure_compose(id, geometric_normal, view, mask);
+
+    uint base = case_index * 6u;
+    out_results.values[base + 0u] = vec4(stack.diffuse, stack.coverage);
+    out_results.values[base + 1u] = vec4(stack.f0, stack.roughness);
+    out_results.values[base + 2u] = vec4(stack.emissive, stack.metallic);
+    out_results.values[base + 3u] =
+        vec4(stack.transmission, stack.clearcoat, stack.weight_sum, stack.coat_attenuation);
+    out_results.values[base + 4u] = vec4(stack.lobes[0].weight, stack.lobes[1].weight,
+                                         stack.lobes[2].weight, stack.lobes[3].weight);
+    out_results.values[base + 5u] = vec4(stack.normal, float(stack.closure_count));
+}

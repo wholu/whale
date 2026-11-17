@@ -1,0 +1,116 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Device-side EXACT-ORDERING OIT resolve for the opt-in StrataSwPass path.
+//
+// One invocation per pixel loads that pixel's fragment list, sorts it by the CPU
+// oracle's rule (farther quantised depth first; on a tie the larger triangle id
+// first, so the smaller id ends up on top), composites them back-to-front
+// source-over over the configured background, and clears the per-pixel counter so
+// the next record starts empty. The two global counters are copied into the target
+// tail for readback and cleared with the per-pixel counters.
+//
+// (AVBOIT)
+
+// engine/renderer/strata/StrataSwRaster.cpp (the CPU source-over compositor); no the reference
+// code is included and no resources/ file is read.
+
+#include "strata_sw_oit_exact.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uvec2 position = gl_GlobalInvocationID.xy;
+    if (position.x >= pc.extent_mode.x || position.y >= pc.extent_mode.y) {
+        return;
+    }
+    const uint pixel_count = pc.extent_mode.x * pc.extent_mode.y;
+    const uint pixel_index = position.y * pc.extent_mode.x + position.x;
+
+    const uint stored = min(io_counters.values[pixel_index], kOitExactCapacity);
+    const uint base = pixel_index * kOitExactCapacity * kOitExactWords;
+
+ // Load the pixel's fragments into registers and insertion-sort them by the CPU
+ // oracle's rule: farther depth first, larger id first on a tie. The store is
+ // freshly zeroed for the next record once this invocation is done with it.
+    uint depths[kOitExactCapacity];
+    uint ids[kOitExactCapacity];
+    uint colors[kOitExactCapacity];
+    for (uint slot = 0u; slot < stored; ++slot) {
+        depths[slot] = io_fragments.values[base + slot * kOitExactWords + 0u];
+        ids[slot] = io_fragments.values[base + slot * kOitExactWords + 1u];
+        colors[slot] = io_fragments.values[base + slot * kOitExactWords + 2u];
+    }
+    for (uint i = 1u; i < stored; ++i) {
+        const uint d = depths[i];
+        const uint id = ids[i];
+        const uint c = colors[i];
+        uint j = i;
+        while (j > 0u && (depths[j - 1u] < d || (depths[j - 1u] == d && ids[j - 1u] < id))) {
+            depths[j] = depths[j - 1u];
+            ids[j] = ids[j - 1u];
+            colors[j] = colors[j - 1u];
+            --j;
+        }
+        depths[j] = d;
+        ids[j] = id;
+        colors[j] = c;
+    }
+ // Clear this pixel's list and its counter for the next record.
+    for (uint slot = 0u; slot < stored; ++slot) {
+        io_fragments.values[base + slot * kOitExactWords + 0u] = 0u;
+        io_fragments.values[base + slot * kOitExactWords + 1u] = 0u;
+        io_fragments.values[base + slot * kOitExactWords + 2u] = 0u;
+    }
+    if (stored > 0u) {
+        io_counters.values[pixel_index] = 0u;
+    }
+
+ // The opaque background this pixel gathered, or the caller's push-constant
+ // colour where the opaque geometry did not reach. The gathered key names the
+ // winning triangle, whose material's own base colour is the background.
+    vec4 background = pc.background;
+    const uint key = oit_exact_background_key(pixel_index, pixel_count) <
+                             io_counters.values.length()
+                         ? io_counters.values[oit_exact_background_key(pixel_index, pixel_count)]
+                         : kOitExactKeyEmpty;
+    if (key != kOitExactKeyEmpty) {
+        background = oit_exact_gathered_colour(key, pc.params.x);
+    }
+
+    vec3 color = background.rgb;
+    float alpha = background.a;
+ // Back-to-front source-over: the far layer is composited first and the near
+ // layer ends on top, so the loop runs in ascending depth (the order above).
+    for (uint slot = 0u; slot < stored; ++slot) {
+        const uint packed = colors[slot];
+        const vec3 src = vec3(float(packed & 0xFFu), float((packed >> 8u) & 0xFFu),
+                              float((packed >> 16u) & 0xFFu)) / 255.0;
+        const float src_a = float((packed >> 24u) & 0xFFu) / 255.0;
+        color = src * src_a + color * (1.0 - src_a);
+        alpha = src_a + alpha * (1.0 - src_a);
+    }
+
+ // Opt-in alpha inversion:
+ // the alpha is replaced with 1 - alpha and the RGB is left alone.
+    if ((pc.params.y & 2u) != 0u) {
+        alpha = 1.0 - alpha;
+    }
+
+    uvec4 packed = uvec4(uvec3(floor(clamp(color, vec3(0.0), vec3(1.0)) * 255.0 + 0.5)),
+                         uint(floor(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5)));
+    io_target.values[pixel_index] = packed.r | (packed.g << 8u) | (packed.b << 16u) |
+                                    (packed.a << 24u);
+
+ // Copy and clear the two global counters once, from the first invocation.
+    if (pixel_index == 0u) {
+        io_target.values[pixel_count + 0u] = io_counters.values[pixel_count + 0u];
+        io_target.values[pixel_count + 1u] = io_counters.values[pixel_count + 1u];
+        io_counters.values[pixel_count + 0u] = 0u;
+        io_counters.values[pixel_count + 1u] = 0u;
+    }
+
+ // Re-seed the background word so the next record sees an empty gather.
+    io_counters.values[oit_exact_background_key(pixel_index, pixel_count)] =
+        kOitExactKeyEmpty;
+}

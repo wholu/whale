@@ -1,0 +1,17 @@
+[package]
+name = "whale-audio-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "C ABI (cdylib) for the whale realtime audio engine, mirroring engine/safety's status-code + catch_unwind pattern"
+license-file = "../../../../LICENSE"
+publish = false
+
+[lib]
+name = "whale_audio_ffi"
+# cdylib for the C++ engine; rlib so the Rust-side FFI round-trip test can link.
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+whale-dsp-core = { path = "../dsp-core" }

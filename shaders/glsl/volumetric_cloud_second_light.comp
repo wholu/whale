@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// The combined extra-light permutation of the cloud trace.
+//
+// * `CLOUD_PER_SAMPLE_ATMOSPHERE_TRANSMITTANCE` (VolumetricCloud.usf:620-624,
+// 869-885) - re-evaluates the atmosphere term per sample for every light.
+// * `CLOUD_SAMPLE_SECOND_LIGHT` (626-644, 1311-1321) - the scene's
+// `AtmosphereLights[1]`; the gate is
+// `IsSecondAtmosphereLightEnabledForCloud` (RendererScene.cpp:1470-1488).
+// * `CLOUD_SAMPLE_LOCAL_LIGHTS` (1188-1298) - per trace sample, every local
+// light with `VolumetricScatteringIntensity > 0` adds its attenuated,
+// shadow-marched, isotropic-phase term.
+// * The distant sky light ambient (SkyAtmosphere.usf:1439-1492 and
+// VolumetricCloud.usf:693-714, 891-900).
+// * `MATERIAL_VOLUMETRIC_ADVANCED_GROUND_CONTRIBUTION` (913-982) - the ground
+// bounce; material-authored in the reference, opt-in here.
+//
+// This file defines all of the extra-light macros. Which sub-behaviours run is
+// the host-written state: `cloud.atmosphere.x` gates the per-sample term, a zero
+// `cloud.light1_color.rgb` removes light1, a zero `cloud.local_light_params.x`
+// skips the local lights, and zero `cloud.distant_light.w` /
+// `cloud.ground_contribution.w` keeps the scalar ambient - one pipeline serves
+// every combination. The default shader stays untouched, so the disabled path
+// keeps its byte-identical frame. The CPU mirrors live in
+// engine/renderer/src/{CloudSecondLight,CloudLocalLights,CloudDistantSkyLight,
+// CloudGroundContribution}.cpp.
+#define WHALE_CLOUD_PER_SAMPLE_TRANSMITTANCE 1
+#define WHALE_CLOUD_SAMPLE_SECOND_LIGHT 1
+#define WHALE_CLOUD_SAMPLE_LOCAL_LIGHTS 1
+#define WHALE_CLOUD_DISTANT_SKY_LIGHT 1
+#define WHALE_CLOUD_GROUND_CONTRIBUTION 1
+#include "volumetric_cloud_march.glsl"
+
+void main() { volumetric_cloud_march(gl_GlobalInvocationID); }

@@ -1,0 +1,249 @@
+#version 450
+
+// Scene culling: frustum + hierarchical-Z occlusion for a table of draw items, compacted into one
+// indirect draw list. One invocation per item.
+//
+// The pyramid is the Strata layout: a storage buffer of vec2 per texel, x = nearest depth, y = farthest
+// depth, and y == 0 means "nothing rendered here or not fully covered", which can never occlude. Mip 0
+// is full resolution, levels are packed back to back and the host passes each level's offset.
+//
+// Conservative by construction. A box is only rejected when it is outside every frustum plane, or when
+// every texel its projected rectangle covers is covered by geometry nearer than the box's own nearest
+// point. Anything the shader cannot decide (degenerate box, box crossing the eye plane, out of budget)
+// is kept.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct SceneItem {
+    vec4 bounds_min;   // xyz, w unused
+    vec4 bounds_max;   // xyz, w unused
+    uvec4 draw;        // index count, first index, vertex offset, flags
+    uvec4 extra;       // item id, material id, reserved, reserved
+};
+
+layout(std140, binding = 0) uniform SceneCullParams {
+    mat4 view_projection;
+    vec4 planes[6];    // xyz = normal, w = distance; positive side is inside
+    vec4 viewport;     // width, height, mip count, padding texels
+    uvec4 counts;      // item count, item capacity, arguments capacity, flags (bit 0 = hiz enabled)
+    uvec4 mip_offsets[6];
+    uvec4 mip_sizes[6]; // width, height per level
+} params;
+
+layout(std430, binding = 1) readonly buffer SceneItems {
+    SceneItem items[];
+} item_table;
+
+layout(std430, binding = 2) readonly buffer HizPyramid {
+    vec2 texels[];
+} hiz;
+
+layout(std430, binding = 3) writeonly buffer DrawArguments {
+    uint args[]; // VkDrawIndexedIndirectCommand: indexCount, instanceCount, firstIndex, vertexOffset,
+                 // firstInstance
+} draw_args;
+
+layout(std430, binding = 4) coherent buffer ArgumentCount {
+    uint draw_count;
+} argument_count;
+
+layout(std430, binding = 5) writeonly buffer VisibleItems {
+    uint visible[];
+} visible;
+
+const uint kMaxVisitedTexels = 4096u;
+
+bool box_outside_frustum(vec3 minimum, vec3 maximum) {
+    // Testing the positive vertex of the box (the corner furthest along each plane normal) is enough:
+    // if that one is outside, every corner is.
+    for (uint plane = 0u; plane < 6u; ++plane) {
+        vec4 p = params.planes[plane];
+        vec3 support = vec3(
+            p.x >= 0.0 ? maximum.x : minimum.x,
+            p.y >= 0.0 ? maximum.y : minimum.y,
+            p.z >= 0.0 ? maximum.z : minimum.z);
+        if (dot(p.xyz, support) + p.w < 0.0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Returns false when the box cannot be tested (crosses the eye plane, fully off screen, non-finite) and
+// the caller must keep the draw.
+bool project_box(vec3 minimum, vec3 maximum, out uvec4 rect, out float nearest) {
+    float min_x = 1.0e30;
+    float min_y = 1.0e30;
+    float max_x = -1.0e30;
+    float max_y = -1.0e30;
+    nearest = 1.0e30;
+    bool any_in_front = false;
+    for (uint corner = 0u; corner < 8u; ++corner) {
+        vec3 point = vec3((corner & 1u) != 0u ? maximum.x : minimum.x,
+                          (corner & 2u) != 0u ? maximum.y : minimum.y,
+                          (corner & 4u) != 0u ? maximum.z : minimum.z);
+        vec4 clip = params.view_projection * vec4(point, 1.0);
+        if (any(isnan(clip)) || any(isinf(clip))) {
+            return false;
+        }
+        if (clip.w <= 1.0e-5) {
+            // A corner at or behind the eye plane. Clipping the box properly would need a full frustum
+            // clip, and skipping just this corner would shrink the rectangle and let the box be rejected
+            // against geometry it actually covers. Keep the item instead: `return false` is the "cannot
+            // decide" answer.
+            return false;
+        }
+        any_in_front = true;
+        vec3 ndc = clip.xyz / clip.w;
+        nearest = min(nearest, ndc.z);
+        min_x = min(min_x, ndc.x);
+        min_y = min(min_y, ndc.y);
+        max_x = max(max_x, ndc.x);
+        max_y = max(max_y, ndc.y);
+    }
+    if (!any_in_front) {
+        return false;
+    }
+    if (!(max_x >= -1.0 && min_x <= 1.0 && max_y >= -1.0 && min_y <= 1.0)) {
+        return false; // fully off screen
+    }
+    // Project into the pyramid's MIP 0 grid, not the viewport: the builder owns that extent and may
+    // build it at half resolution (`StrataHzbBuildOptions::half_mip0`). Addressing the walk with
+    // viewport pixels while the levels are half that size truncates the rectangle at the mip 0 edge and
+    // rejects boxes whose visible part lies past it. `hiz_project_bounds` on the CPU uses the same
+    // convention: width/height are the mip 0 extent, padding is in mip 0 texels.
+    if (params.mip_sizes[0].x == 0u || params.mip_sizes[0].y == 0u) {
+        return false;
+    }
+    float width = float(params.mip_sizes[0].x);
+    float height = float(params.mip_sizes[0].y);
+    float padding = params.viewport.w;
+    // Clamp depths into the buffer's range: an orthographic projection has w == 1 everywhere, so a box
+    // poking through the near plane shows up only here, and a negative depth would compare as "nearer"
+    // than every texel and wrongly survive every test.
+    nearest = clamp(nearest, 0.0, 1.0);
+    float px0 = (min_x * 0.5 + 0.5) * width;
+    float px1 = (max_x * 0.5 + 0.5) * width;
+    float py0 = (0.5 - max_y * 0.5) * height;
+    float py1 = (0.5 - min_y * 0.5) * height;
+    uint x0 = uint(clamp(floor(px0) - padding, 0.0, width - 1.0));
+    uint y0 = uint(clamp(floor(py0) - padding, 0.0, height - 1.0));
+    uint x1 = uint(clamp(ceil(px1) + padding, 0.0, width));
+    uint y1 = uint(clamp(ceil(py1) + padding, 0.0, height));
+    x1 = max(x1, x0 + 1u);
+    y1 = max(y1, y0 + 1u);
+    rect = uvec4(x0, y0, x1, y1);
+    return true;
+}
+
+// Same walk as cull/HizOcclusion.cpp: start at the coarsest level whose texel fits inside the rectangle,
+// descend only into the texels that failed. `visited` is shared across the whole item so one box cannot
+// cost unbounded time.
+bool rect_occluded(uvec4 rect, float nearest, inout uint visited) {
+    if ((params.counts.w & 1u) == 0u) {
+        return false;
+    }
+    uint level = 0u;
+    uint texel = 1u;
+    uint levels = uint(params.viewport.z);
+    uint rect_width = rect.z - rect.x;
+    uint rect_height = rect.w - rect.y;
+    while (level + 1u < levels && rect_width >= texel * 2u && rect_height >= texel * 2u) {
+        ++level;
+        texel *= 2u;
+    }
+    if (level >= levels) {
+        return false;
+    }
+    // Stack-free descent: walk one level at a time over the sub-rectangle expressed in that level's grid.
+    uvec4 current = uvec4(rect.x / texel, rect.y / texel, (rect.z + texel - 1u) / texel,
+                          (rect.w + texel - 1u) / texel);
+    for (;; --level) {
+        uvec4 size = params.mip_sizes[level];
+        uint offset = params.mip_offsets[level].x;
+        current.x = min(current.x, size.x);
+        current.z = min(current.z, size.x);
+        current.y = min(current.y, size.y);
+        current.w = min(current.w, size.y);
+        if (current.z <= current.x || current.w <= current.y) {
+            return false;
+        }
+        bool all_occlude = true;
+        uvec4 failing = uvec4(0xFFFFFFFFu, 0xFFFFFFFFu, 0u, 0u);
+        for (uint y = current.y; y < current.w && all_occlude; ++y) {
+            for (uint x = current.x; x < current.z; ++x) {
+                if (visited >= kMaxVisitedTexels) {
+                    return false;
+                }
+                ++visited;
+                float farthest = hiz.texels[offset + y * size.x + x].y;
+                if (!(farthest > 0.0) || !(farthest < nearest)) {
+                    // This texel may still show the box. Track the union of failing texels so the next
+                    // level only re-tests those.
+                    all_occlude = false;
+                    failing = uvec4(min(failing.x, x), min(failing.y, y), max(failing.z, x + 1u),
+                                    max(failing.w, y + 1u));
+                }
+            }
+        }
+        if (all_occlude) {
+            return true;
+        }
+        if (level == 0u) {
+            return false;
+        }
+        // Refine the failing region into the next level's grid.
+        current = uvec4(failing.x * 2u, failing.y * 2u, failing.z * 2u, failing.w * 2u);
+    }
+    return false;
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if ((params.counts.w & 2u) == 0u || index >= params.counts.x) {
+        return;
+    }
+    SceneItem item = item_table.items[index];
+    vec3 minimum = item.bounds_min.xyz;
+    vec3 maximum = item.bounds_max.xyz;
+    if (any(isnan(minimum)) || any(isnan(maximum)) || any(isinf(minimum)) || any(isinf(maximum))) {
+        return; // an unusable box is not drawn rather than drawn at the origin
+    }
+    if (box_outside_frustum(minimum, maximum)) {
+        return;
+    }
+    uvec4 rect;
+    float nearest = 0.0;
+    if (project_box(minimum, maximum, rect, nearest)) {
+        uint visited = 0u;
+        if (rect_occluded(rect, nearest, visited)) {
+            return;
+        }
+    }
+    // Reserve one argument record, then fill it. A plain atomicAdd followed by an early-out would
+    // leave draw_count above the argument capacity, and the host passes that count to
+    // vkCmdDrawIndexedIndirectCount while other consumers read it to size their walks; reserve with
+    // a CAS loop instead (same pattern as strata_cull.comp) so the counter never exceeds the buffer
+    // and a lost race retries instead of dropping the reservation.
+    uint slot;
+    for (;;) {
+        slot = atomicAdd(argument_count.draw_count, 0u);
+        if (slot >= params.counts.z) {
+            return;
+        }
+        if (atomicCompSwap(argument_count.draw_count, slot, slot + 1u) == slot) {
+            break;
+        }
+    }
+    uint base = slot * 5u;
+    draw_args.args[base + 0u] = item.draw.x; // index count
+    draw_args.args[base + 1u] = 1u;         // instance count
+    draw_args.args[base + 2u] = item.draw.y; // first index
+    draw_args.args[base + 3u] = item.draw.z; // vertex offset
+    // firstInstance carries the item's *table row*, which is how the batch vertex stage finds this
+    // item's transform and material without a per-item binding. The row is the caller's id, not the
+    // compaction slot: one table is shared by every batch of a frame, so slot numbers would collide
+    // across batches and read another batch's rows.
+    draw_args.args[base + 4u] = item.extra.x;
+    visible.visible[slot] = item.extra.x;
+}

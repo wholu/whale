@@ -1,0 +1,123 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Visage face-shading CPU/GPU parity probe. The shipping face.glsl is included
+// directly, so this exercises the same functions face.frag uses for the skin,
+// eye, teeth, lip, and hair paths.
+//
+// One case is ten vec4s:
+//   [0] normal.xyz + roughness       [1] view.xyz + skin thickness
+//   [2] light.xyz + scatter          [3] strand tangent.xyz + hair anisotropy
+//   [4] albedo.rgb + hair shift      [5] uv.xy + gaze.xy
+//   [6] eye_params                   [7] face_params
+//   [8] face_params2                 [9] hair_params
+// Thirteen vec4s are written back:
+//   [0] skin surface wrap/scatter/transmission/energy
+//   [1] eye sclera/iris/limbal/pupil
+//   [2] eye catchlight/cornea
+//   [3] teeth diffuse/translucency/enamel
+//   [4] lip diffuse/scatter/gloss
+//   [5] hair specular/secondary lobe/transmission/shadow opacity
+//   [6] composed face_skin_lighting().rgb
+//   [7] composed face_eye_lighting().rgb
+//   [8] composed face_teeth_lighting().rgb
+//   [9] composed face_lip_lighting().rgb
+//  [10] composed face_hair_lighting().rgb
+//  [11] non-finite colour through face.frag's magenta guard
+//  [12] finite colour through the same guard (must pass through unchanged)
+//
+// The composed cases include the low-quality branch: refraction = 0 must remove
+// the corneal term, and a zero hair secondary gain must remove the wider lobe.
+
+#include "face.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Cases {
+    vec4 values[];
+} in_cases;
+
+layout(set = 0, binding = 1, std430) writeonly buffer Results {
+    vec4 values[];
+} out_results;
+
+layout(push_constant) uniform Params {
+    uint case_count;
+} params;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= params.case_count) {
+        return;
+    }
+    uint base = index * 10u;
+    vec3 N = in_cases.values[base + 0u].xyz;
+    float roughness = in_cases.values[base + 0u].w;
+    vec3 V = in_cases.values[base + 1u].xyz;
+    float skin_thickness = in_cases.values[base + 1u].w;
+    vec3 L = in_cases.values[base + 2u].xyz;
+    float scatter = in_cases.values[base + 2u].w;
+    vec3 T = in_cases.values[base + 3u].xyz;
+    float anisotropy = in_cases.values[base + 3u].w;
+    vec3 albedo = in_cases.values[base + 4u].rgb;
+    float hair_shift = in_cases.values[base + 4u].w;
+    vec2 uv = in_cases.values[base + 5u].xy;
+    vec2 gaze = in_cases.values[base + 5u].zw;
+    vec4 eye_params = in_cases.values[base + 6u];
+    vec4 face_params = in_cases.values[base + 7u];
+    vec4 face_params2 = in_cases.values[base + 8u];
+    vec4 hair_params = in_cases.values[base + 9u];
+
+    float no_l = dot(N, L);
+    float no_v = dot(N, V);
+    vec3 B = normalize(cross(N, T));
+    vec3 light_color = vec3(1.0);
+
+    uint out_base = index * 13u;
+    out_results.values[out_base + 0u] = face_skin_surface(no_l, 0.45, skin_thickness, scatter);
+
+    FaceEyeSample eye = face_eye_shading(uv, gaze, eye_params, face_params, face_params2, L, V);
+    out_results.values[out_base + 1u] = vec4(eye.sclera, eye.iris, eye.limbal, eye.pupil);
+    out_results.values[out_base + 2u] = vec4(eye.catchlight, eye.cornea, 0.0, 0.0);
+
+    float coating = roughness < 0.25 ? 1.0 : 0.6;
+    FaceTeethSample teeth = face_teeth_surface(no_l, coating, face_params.y);
+    out_results.values[out_base + 3u] = vec4(teeth.diffuse, teeth.translucency, teeth.enamel, 0.0);
+
+    FaceLipSample lip = face_lip_surface(no_l, face_params.z, 1.0 - roughness);
+    out_results.values[out_base + 4u] = vec4(lip.diffuse, lip.scatter, lip.gloss, 0.0);
+
+    vec2 lobes = face_hair_strand_lobes(T, N, V, L, roughness, hair_shift, anisotropy);
+    float specular = face_hair_anisotropic_specular(T, N, V, L, roughness, hair_shift, anisotropy);
+    float transmission = face_hair_strand_transmission(no_l, no_v, 0.85);
+    float shadow = face_hair_shadow_opacity(1.0, hair_params.z);
+    out_results.values[out_base + 5u] = vec4(specular, lobes.y, transmission, shadow);
+
+    out_results.values[out_base + 6u] =
+        vec4(face_skin_lighting(N, V, L, albedo, light_color, roughness, 1.0, face_params,
+                                face_params2),
+             0.0);
+    out_results.values[out_base + 7u] =
+        vec4(face_eye_lighting(N, T, B, V, L, uv, gaze, eye_params, face_params, face_params2,
+                               albedo, light_color),
+             0.0);
+    out_results.values[out_base + 8u] =
+        vec4(face_teeth_lighting(N, V, L, albedo, light_color, roughness, face_params), 0.0);
+    out_results.values[out_base + 9u] =
+        vec4(face_lip_lighting(N, V, L, albedo, light_color, roughness, face_params), 0.0);
+    out_results.values[out_base + 10u] =
+        vec4(face_hair_lighting(N, T, V, L, albedo, light_color, roughness, hair_params,
+                                face_params),
+             0.0);
+    // face.frag's final guard: a non-finite colour is replaced with magenta,
+    // while a finite colour is left unchanged. Mirrored here so the GPU path
+    // is probed, not just the CPU function.
+    float zero = roughness - roughness;
+    vec3 non_finite = vec3(1.0, 0.5, 0.25) / max(zero, 0.0);
+    vec3 guarded = (any(isnan(non_finite)) || any(isinf(non_finite)))
+                       ? vec3(1.0, 0.0, 1.0) : non_finite;
+    out_results.values[out_base + 11u] = vec4(guarded, 0.0);
+    vec3 finite = vec3(0.25, 0.5, 0.75);
+    out_results.values[out_base + 12u] = vec4(
+        (any(isnan(finite)) || any(isinf(finite))) ? vec3(1.0, 0.0, 1.0) : finite, 0.0);
+}

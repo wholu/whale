@@ -1,0 +1,132 @@
+{
+  "format": "whaleui",
+  "version": 1,
+  "name": "facet_pause",
+  "styles": {
+    "dim": {
+      "padding": [0, 0, 0, 0],
+      "normal": {
+        "background": { "kind": "solid", "color": "#04070CC4" }
+      }
+    },
+    "panel": {
+      "padding": [30, 26, 30, 26],
+      "normal": {
+        "background": { "kind": "solid", "color": "#10151EF4", "radius": 14 },
+        "border": { "kind": "solid", "color": "#33415AFF", "radius": 14 },
+        "border_width": 1
+      }
+    },
+    "title": {
+      "padding": [0, 0, 0, 0],
+      "normal": { "background": { "kind": "none" } },
+      "text": {
+        "font": "body", "size": 40, "color": "#F5F8FF",
+        "align": "center", "vertical": "center",
+        "shadow": true, "shadow_color": "#00000099", "shadow_offset": [0, 2]
+      }
+    },
+    "subtitle": {
+      "padding": [0, 0, 0, 0],
+      "normal": { "background": { "kind": "none" } },
+      "text": { "font": "body", "size": 14, "color": "#8FA3BF", "align": "center", "vertical": "center" }
+    },
+    "section": {
+      "padding": [0, 0, 0, 0],
+      "normal": { "background": { "kind": "none" } },
+      "text": { "font": "body", "size": 13, "color": "#7E93B0", "align": "left", "vertical": "center" }
+    },
+    "hint": {
+      "padding": [0, 0, 0, 0],
+      "normal": { "background": { "kind": "none" } },
+      "text": { "font": "body", "size": 13, "color": "#A9BCD6", "align": "center", "vertical": "center" }
+    }
+  },
+  "animations": {
+    "pause_in": {
+      "duration": 0.22,
+      "loop": false,
+      "tracks": [
+        {
+          "property": "opacity",
+          "keys": [
+            { "time": 0.0, "value": 0.0 },
+            { "time": 0.22, "value": 1.0, "easing": "out_cubic" }
+          ]
+        },
+        {
+          "property": "scale",
+          "keys": [
+            { "time": 0.0, "value": 0.96 },
+            { "time": 0.22, "value": 1.0, "easing": "out_cubic" }
+          ]
+        },
+        {
+          "property": "translation_y",
+          "keys": [
+            { "time": 0.0, "value": 14.0 },
+            { "time": 0.22, "value": 0.0, "easing": "out_cubic" }
+          ]
+        }
+      ]
+    }
+  },
+  "root": {
+    "type": "CanvasPanel",
+    "name": "PauseRoot",
+    "children": [
+      {
+        "type": "Widget",
+        "name": "Dim",
+        "style": "dim",
+        "slot": { "anchors": [0, 0, 1, 1], "offsets": [0, 0, 0, 0], "auto_size": false }
+      },
+      {
+        "type": "VerticalBox",
+        "name": "MenuPanel",
+        "style": "panel",
+        "spacing": 10,
+        "slot": {
+          "anchors": [0.5, 0.5, 0.5, 0.5],
+          "offsets": [0, 0, 640, 470],
+          "alignment": [0.5, 0.5],
+          "auto_size": false
+        },
+        "children": [
+          { "type": "TextBlock", "name": "Title", "text": "PAUSED", "style": "title",
+            "slot": { "padding": [0, 0, 0, 2] } },
+          { "type": "TextBlock", "name": "Subtitle", "text": "COURTYARD / SECTOR 7", "style": "subtitle" },
+          { "type": "Widget", "name": "Gap", "slot": { "padding": [0, 12, 0, 12] } },
+          { "type": "Button", "name": "Resume", "label": "RESUME", "action": "resume" },
+          { "type": "Button", "name": "Controls", "label": "CONTROLS", "action": "controls" },
+          { "type": "Button", "name": "Quit", "label": "QUIT TO DESKTOP", "action": "quit" },
+          { "type": "Widget", "name": "Gap2", "slot": { "padding": [0, 6, 0, 6] } },
+          { "type": "TextBlock", "name": "SettingsHeader", "text": "AUDIO", "style": "section" },
+          {
+            "type": "GridPanel",
+            "name": "Settings",
+            "column_spacing": 12,
+            "row_spacing": 6,
+            "columns": [ { "kind": "auto" }, { "kind": "star" } ],
+            "rows": [ { "kind": "auto" }, { "kind": "auto" } ],
+            "children": [
+              { "type": "TextBlock", "name": "MasterLabel", "text": "MASTER", "style": "section",
+                "slot": { "row": 0, "column": 0 } },
+              { "type": "Slider", "name": "Master", "min": 0, "max": 1, "step": 0.05, "value": 0.8,
+                "slot": { "row": 0, "column": 1 },
+                "bind": [ { "target": "value", "source": "settings.master", "two_way": true } ] },
+              { "type": "TextBlock", "name": "MusicLabel", "text": "MUSIC", "style": "section",
+                "slot": { "row": 1, "column": 0 } },
+              { "type": "Slider", "name": "Music", "min": 0, "max": 1, "step": 0.05, "value": 0.55,
+                "slot": { "row": 1, "column": 1 },
+                "bind": [ { "target": "value", "source": "settings.music", "two_way": true } ] }
+            ]
+          },
+          { "type": "TextBlock", "name": "Hint", "text": "UP/DOWN NAVIGATE   ENTER SELECT   ESC RESUME",
+            "style": "hint", "slot": { "padding": [0, 4, 0, 0] },
+            "bind": [ { "target": "text", "source": "menu.hint" } ] }
+        ]
+      }
+    ]
+  }
+}

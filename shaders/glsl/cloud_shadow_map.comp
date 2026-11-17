@@ -1,0 +1,123 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Light-space volumetric cloud shadow map, one invocation per texel.
+//
+// * the shadow-specific shell early-outs (lines 1861-1898), including the under-layer case
+// that writes zeros and skips the march,
+// * a linear march through the cloud shell with the CPU-computed sample count (lines 1900-1946),
+// * front depth, mean grey extinction and maximum grey optical depth with the global strength
+// baked in (lines 1948-1954).
+//
+// The receiver (shaders/glsl/include/cloud_shadow.glsl) mirrors
+// VolumetricCloudCommon.ush:54-68. the reference then applies an optional spatial/temporal filter to this
+// map; that chain is deliberately deferred (see docs/cloud-shadows.md).
+//
+// Units: world positions and densities are metres; layer altitudes and the frame far depth are
+// kilometres. The density field is the same `cloud_field.glsl` used by the view trace, matching
+// the reference's contract where both passes evaluate the same cloud material.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "cloud_field.glsl"
+
+// std140 layout shared with renderer::CloudShadowUniforms (CloudShadow.h) and the receiver
+// block in cloud_shadow.glsl. Keep the three declarations in sync.
+layout(set = 0, binding = 0, std140) uniform CloudShadowUniforms {
+    mat4 world_to_light_clip;
+    mat4 light_clip_to_world;
+    vec4 layer;  // planet radius km, bottom altitude km, layer height km, density 1/m
+    vec4 shape;  // coverage, shape scale 1/m, detail scale 1/m, erosion
+    vec4 light;  // xyz travel direction, w far depth km
+    vec4 params; // x sample count, y strength, z depth bias km, w time seconds
+    vec4 wind;   // x wind x, y wind z, z resolution, w enabled
+    vec4 noise;       // mode, flipbook tiles x, tiles y, frame count
+    vec4 noise_scale; // x noise-lattice units per flipbook tile
+} shadow;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D shadow_map_out;
+// Same baked volume the view trace samples; mode 0 keeps the procedural branch.
+layout(set = 0, binding = 2) uniform sampler2D cloud_noise_texture;
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const int resolution = int(shadow.wind.z + 0.5);
+    if (any(greaterThanEqual(pixel, ivec2(resolution)))) {
+        return;
+    }
+
+    const CloudField field =
+        CloudField(shadow.layer, shadow.shape, vec2(shadow.wind.x, shadow.wind.y),
+                   shadow.noise, shadow.noise_scale);
+    const float time = shadow.params.w;
+    const vec3 light_direction = normalize(shadow.light.xyz);
+    const float far_depth_km = shadow.light.w;
+
+ // the reference's CloudShadowUvToWorldSpace with the project's standard [0, 1] depth: the shadow near
+ // plane is 0, while the reference's reversed-Z near plane is 1 (VolumetricCloudCommon.ush:26-33).
+    const vec2 uv = (vec2(pixel) + 0.5) / float(resolution);
+    const vec3 ndc = vec3(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0);
+    const vec4 near_clip = shadow.light_clip_to_world * vec4(ndc, 1.0);
+    const vec3 near_world = near_clip.xyz / near_clip.w;
+
+    float t_min_km = 0.0;
+    float t_max_km = 0.0;
+    const int range_kind = cloud_shadow_shell_range(near_world * 0.001, light_direction,
+                                                    shadow.layer, t_min_km, t_max_km);
+    if (range_kind == 0) {
+ // No top-shell intersection: the reference writes the far depth (VolumetricCloud.usf:1896).
+        imageStore(shadow_map_out, pixel, vec4(far_depth_km, 0.0, 0.0, 0.0));
+        return;
+    }
+    if (range_kind == 1) {
+ // Inside/under the layer: the reference writes zeros and skips the march
+ // (VolumetricCloud.usf:1876-1881).
+        imageStore(shadow_map_out, pixel, vec4(0.0));
+        return;
+    }
+
+    const float t_min_m = max(t_min_km, 0.0) * 1000.0;
+    const float t_max_m = max(t_max_km, 0.0) * 1000.0;
+    const float shadow_length_m = t_max_m - t_min_m;
+    if (!(shadow_length_m > 0.0)) {
+        imageStore(shadow_map_out, pixel, vec4(t_max_m * 0.001, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    const float sample_count = max(shadow.params.x, 1.0);
+    const float inverse_count = 1.0 / sample_count;
+    const float dt_m = shadow_length_m * inverse_count;
+    const float default_far_depth_m = far_depth_km * 1000.0;
+    const vec3 world_on_layer = near_world + light_direction * t_min_m;
+
+    float near_depth_m = default_far_depth_m;
+    float extinction_acc = 0.0;
+    float max_optical_depth = 0.0;
+    float medium_count = 0.0;
+ // Linear shadow samples: ShadowT starts at 0.5, so no sample sits on the shell entry
+ // (VolumetricCloud.usf:1920-1945).
+    for (float shadow_t = 0.5; shadow_t < sample_count; shadow_t += 1.0) {
+        const float sample_t = shadow_length_m * (shadow_t * inverse_count);
+        const vec3 sample_position = world_on_layer + light_direction * sample_t;
+        const float density =
+            cloud_field_density(sample_position, field, time, cloud_noise_texture);
+        const bool medium = density > 0.0;
+        if (medium) {
+            near_depth_m = min(near_depth_m, sample_t);
+            medium_count += 1.0;
+        }
+        extinction_acc += density;
+        max_optical_depth += density * dt_m;
+    }
+
+ // VolumetricCloud.usf:1948-1954. The mean divides by the samples that contain medium, and
+ // both stored extinction values are scaled by the global cloud shadow strength.
+    const float mean_extinction =
+        shadow.params.y * extinction_acc / max(1.0, medium_count);
+    const float max_grey_optical_depth = shadow.params.y * max_optical_depth;
+    const bool no_hit = near_depth_m == default_far_depth_m;
+    const float front_depth_km =
+        no_hit ? t_max_m * 0.001 : (t_min_m + near_depth_m) * 0.001;
+    imageStore(shadow_map_out, pixel,
+               vec4(max(0.0, front_depth_km + shadow.params.z), mean_extinction,
+                    max_grey_optical_depth, 0.0));
+}

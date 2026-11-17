@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "engine/safety",
+    "tools/rs/asset-audit",
+]
+default-members = [
+    "engine/safety",
+    "tools/rs/asset-audit",
+]
+resolver = "3"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

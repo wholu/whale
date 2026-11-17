@@ -1,0 +1,16 @@
+#version 450
+
+// R0 compute smoke test: one invocation per storage-buffer element.
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Data {
+    uint values[];
+} data;
+
+layout(push_constant) uniform PushConstants {
+    uint addend;
+} pc;
+
+void main() {
+    data.values[gl_GlobalInvocationID.x] += pc.addend;
+}

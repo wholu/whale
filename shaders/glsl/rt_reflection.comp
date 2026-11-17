@@ -1,0 +1,141 @@
+#version 460
+
+// Ray-traced reflections (hardware ray query).
+//
+// GPU twin of renderer::rt_reflection_ray() from engine/renderer/src/RayTracing.cpp. The contract
+// is the one that file documents:
+//
+//   * importance_sample_ggx() draws a Trowbridge-Reitz half-vector (Karis 2013) in a tangent
+//     frame; the same low-discrepancy pair drives both paths, so a given pixel/roughness/sample
+//     produces the same direction on the CPU and the GPU,
+//   * the origin is offset along the normal by `origin_bias`,
+//   * a roughness above the cutoff writes `valid = 0` and the composite keeps the IBL fallback;
+//     it never blends a half-traced colour,
+//   * a miss keeps `confidence = 0` so the composite can leave the soft fallback untouched.
+//
+// Whale-native choices (not copied from a reference engine):
+//   * the payload is one packed octahedral direction plus a hit distance, so the resolve pass can
+//     rebuild the ray without a second dispatch;
+//   * hit radiance is traced as a 1-sample closest hit and *shaded on the CPU-free path*: the
+//     resolve pass samples the scene colour at the reprojected hit, so a hit looks like whatever
+//     the GBuffer already shaded instead of a second forward shading site;
+//   * cone jitter across `sample_slot` accumulates in the resolve pass, not here, so one
+//     reflection shader serves both the hard and the soft path.
+//
+// Output: rgb = hit radiance (0 for a miss), a = confidence in [0,1] (0 = miss / invalid roughness).
+
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 1, std140) uniform RtReflectionParams {
+    mat4 inverse_view_projection;
+    vec4 camera_position;   // xyz, frame index
+    vec4 params0;           // x = max distance, y = origin bias, z = max roughness, w = sample slot
+    vec4 params1;           // x = mask, y = sample count, z = width, w = height
+    vec4 params2;           // x = intensity, y = enabled, z = debug, w = fallback max lod
+} p;
+layout(set = 0, binding = 2) uniform sampler2D depth_tex;
+layout(set = 0, binding = 3) uniform sampler2D normal_tex;
+layout(set = 0, binding = 4) uniform sampler2D material_tex;
+layout(set = 0, binding = 5) uniform sampler2D scene_tex;
+layout(rgba16f, set = 0, binding = 6) uniform writeonly image2D out_reflection;
+
+const float kPi = 3.14159265358979323846;
+
+// Uniform pair from a (pixel, sample, slot) key: the same scramble the CPU reference uses
+// (bit-reversal of a mixed key), so multi-frame accumulation is reproducible headlessly.
+vec2 sample_pair(ivec2 pixel, uint sample_index, uint sample_count, uint slot) {
+    uint n = max(sample_count, 1u);
+    uint i = (sample_index + slot) % n;
+    uint key = uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + i * 26699u + slot * 65537u;
+    key ^= key >> 16; key *= 0x7feb352du;
+    key ^= key >> 15; key *= 0x846ca68bu;
+    key ^= key >> 16;
+    float u1 = float(key & 0xFFFFu) / 65536.0;
+    uint key2 = key * 747796405u + 2891336453u;
+    key2 ^= key2 >> 16;
+    float u2 = float(key2 & 0xFFFFu) / 65536.0;
+    return vec2(u1, u2);
+}
+
+// Trowbridge-Reitz (GGX) half-vector in a tangent frame. Karis 2013 approximation; matches
+// renderer::importance_sample_ggx().
+vec3 importance_sample_ggx(vec2 xi, vec3 normal, float roughness) {
+    float a = roughness * roughness;
+    float phi = 2.0 * kPi * xi.x;
+    float cos_theta = sqrt((1.0 - xi.y) / (1.0 + (a * a - 1.0) * xi.y));
+    float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+    vec3 h = vec3(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
+    vec3 up = abs(normal.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(up, normal));
+    vec3 bitangent = cross(normal, tangent);
+    return normalize(tangent * h.x + bitangent * h.y + normal * h.z);
+}
+
+vec3 world_from_uv(vec2 uv, float depth01) {
+    vec4 ndc = vec4(uv * 2.0 - 1.0, depth01, 1.0);
+    vec4 world = p.inverse_view_projection * ndc;
+    return world.xyz / world.w;
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(int(p.params1.z), int(p.params1.w));
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    float depth01 = texture(depth_tex, uv).r;
+    if (depth01 >= 1.0) {
+        imageStore(out_reflection, coord, vec4(0.0));
+        return;
+    }
+
+    vec4 material = texture(material_tex, uv);
+    // A placeholder material texture carries zeros, which is a legal roughness; clamp only.
+    float roughness = clamp(material.r, 0.0, 1.0);
+    if (roughness > p.params0.z) {
+        // Above the cutoff the ray is not traced and the composite keeps the IBL fallback.
+        imageStore(out_reflection, coord, vec4(0.0));
+        return;
+    }
+
+    vec3 position = world_from_uv(uv, depth01);
+    vec3 normal = normalize(texture(normal_tex, uv).xyz);
+    vec3 view_dir = normalize(position - p.camera_position.xyz);
+
+    uint samples = max(uint(p.params1.y), 1u);
+    uint slot = uint(p.params0.w);
+    uint mask = uint(p.params1.x);
+
+    vec2 xi = sample_pair(coord, 0u, samples, slot);
+    vec3 half_vector = importance_sample_ggx(xi, normal, roughness);
+    vec3 dir = normalize(reflect(view_dir, half_vector));
+    if (dot(dir, normal) <= 0.0) {
+        imageStore(out_reflection, coord, vec4(0.0));
+        return;
+    }
+
+    vec3 origin = position + normal * p.params0.y;
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, scene, gl_RayFlagsOpaqueEXT, mask, origin, 1e-3, dir, p.params0.x);
+    while (rayQueryProceedEXT(query)) {
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        // A miss keeps confidence 0, so the resolve pass leaves the soft fallback in place.
+        imageStore(out_reflection, coord, vec4(0.0));
+        return;
+    }
+
+    float t = rayQueryGetIntersectionTEXT(query, true);
+    vec3 hit_position = origin + dir * t;
+    // Reproject the hit into the previous frame's screen space is the resolve pass's job; here we
+    // carry the hit position in rgb and the confidence in a. The resolve pass reads rgb and
+    // samples the shaded scene at the reprojected UV.
+    float confidence = clamp(1.0 - roughness / max(p.params0.z, 1e-4), 0.0, 1.0);
+    imageStore(out_reflection, coord, vec4(hit_position, confidence));
+}

@@ -1,0 +1,76 @@
+#version 450
+
+// GPU parity probe for the v2 cloud-shadow temporal helpers used by
+// shaders/glsl/cloud_shadow_temporal.comp and mirrored by the CPU oracle in
+// tests/unit/renderer/test_cloud_shadow_temporal_validity.cpp.
+//
+// HEAD snapshot,
+// MainShadowTemporalProcessCS),
+// metre/kilometre units. One invocation per case; results are compared against the CPU helpers.
+// The host registers this shader (the CPU task does not edit CMakeLists.txt).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct TemporalCase {
+    vec4 prev_light_position;  // xyz metres
+    vec4 prev_light_direction; // xyz travel direction
+    vec4 curr_light_position;  // xyz metres
+    vec4 curr_light_direction; // xyz travel direction
+    vec4 prev_anchor;          // xyz look-at point (metres)
+    vec4 curr_anchor;          // xyz look-at point (metres)
+    vec4 meta;                 // x prev depth km, y rotation-cut cos, z anchor epsilon (m^2)
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer Cases {
+    TemporalCase cases[];
+} in_cases;
+
+layout(set = 0, binding = 1, std430) writeonly buffer Results {
+    vec4 values[]; // x cut, y anchor moved, z rebased depth km, w dot(prev, curr)
+} out_results;
+
+layout(push_constant) uniform ProbePush {
+    uint case_count;
+} push;
+
+bool finite_direction(vec3 value) {
+    // NaN and +/-inf both fail an abs <= bound test.
+    return abs(value.x) <= 1.0e30 && abs(value.y) <= 1.0e30 && abs(value.z) <= 1.0e30;
+}
+
+bool rotation_cut(vec3 previous_direction, vec3 current_direction, float threshold) {
+    if (!finite_direction(previous_direction) || !finite_direction(current_direction)) {
+        return true;
+    }
+    return dot(previous_direction, current_direction) < threshold;
+}
+
+bool anchor_moved(vec3 previous_anchor, vec3 current_anchor, float epsilon_m2) {
+    if (!finite_direction(previous_anchor) || !finite_direction(current_anchor)) {
+        return false;
+    }
+    return dot(current_anchor - previous_anchor, current_anchor - previous_anchor) > epsilon_m2;
+}
+
+float rebase_depth_km(float previous_depth_km, vec3 previous_position, vec3 previous_direction,
+                      vec3 current_position, vec3 current_direction) {
+    vec3 world_m = previous_position + previous_direction * (previous_depth_km * 1000.0);
+    return dot(world_m - current_position, current_direction) / 1000.0;
+}
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= push.case_count) {
+        return;
+    }
+    const TemporalCase c = in_cases.cases[gid];
+    const bool cut = rotation_cut(c.prev_light_direction.xyz, c.curr_light_direction.xyz,
+                                  c.meta.y);
+    const bool moved = anchor_moved(c.prev_anchor.xyz, c.curr_anchor.xyz, c.meta.z);
+    const float rebased = rebase_depth_km(c.meta.x, c.prev_light_position.xyz,
+                                          c.prev_light_direction.xyz, c.curr_light_position.xyz,
+                                          c.curr_light_direction.xyz);
+    out_results.values[gid] =
+        vec4(cut ? 1.0 : 0.0, moved ? 1.0 : 0.0, rebased,
+             dot(c.prev_light_direction.xyz, c.curr_light_direction.xyz));
+}

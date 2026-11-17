@@ -1,0 +1,19 @@
+[package]
+name = "whale-safety"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Rust safety leaf for whale: the cooked-asset parsers behind a versioned C ABI"
+license-file = "../../LICENSE"
+publish = false
+
+[lib]
+# staticlib is the opt-in engine path; rlib keeps the crate testable in plain Rust.
+name = "whale_safety_rust"
+crate-type = ["staticlib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+# The same parser modules the standalone auditor uses. Path dependency so the
+# two always agree, and so no second copy of the parsers can drift.
+whale-asset-audit = { path = "../../tools/rs/asset-audit", default-features = false }

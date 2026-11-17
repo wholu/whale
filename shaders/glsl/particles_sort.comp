@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "particles_common.glsl"
+
+layout(local_size_x = WHALE_PARTICLE_WORKGROUP) in;
+
+layout(set = 0, binding = 4) readonly buffer KeysIn { SortPair keys_in[]; };
+layout(set = 0, binding = 5) writeonly buffer KeysOut { SortPair keys_out[]; };
+
+layout(push_constant) uniform Push {
+    uint stage_size;
+    uint stride;
+    uint count;
+    uint pad;
+} pc;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.count) {
+        return;
+    }
+    uint partner = index ^ pc.stride;
+    if (partner <= index) {
+        return;
+    }
+    SortPair a = keys_in[index];
+    SortPair b = keys_in[partner];
+    bool ascending = (index & pc.stage_size) == 0u;
+    bool swap = ascending ? (a.key > b.key || (a.key == b.key && a.index > b.index))
+                          : (a.key < b.key || (a.key == b.key && a.index < b.index));
+    if (swap) {
+        keys_out[index] = b;
+        keys_out[partner] = a;
+    } else {
+        keys_out[index] = a;
+        keys_out[partner] = b;
+    }
+}

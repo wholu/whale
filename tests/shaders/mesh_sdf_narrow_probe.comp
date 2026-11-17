@@ -1,0 +1,61 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Device-side probe for the opt-in bounded sparse narrow band. Includes the
+// shipping shaders/glsl/include/mesh_sdf.glsl so the test exercises the exact
+// sampler functions particles_update.comp would call.
+
+// sample_conservative()/mesh_sdf_push_out() on MeshSdfNarrowBand.
+//
+// Honest limit: this is a sampler probe over a CPU-packed flat sparse band;
+// there is no GPU BUILDER / dirty-volume recook (would need ray query and
+// build=true), which remains an open gap.
+
+#include "mesh_sdf.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) writeonly buffer Results {
+    vec4 values[];
+} out_results;
+
+layout(set = 0, binding = 1, std430) readonly buffer Positions {
+    vec4 values[];
+} in_positions;
+
+layout(set = 0, binding = 2, std430) readonly buffer Velocities {
+    vec4 values[];
+} in_velocities;
+
+// x = volume index (cast to uint), y = restitution, z = friction, w = reserved.
+layout(set = 0, binding = 3, std430) readonly buffer Params {
+    vec4 values[];
+} in_params;
+
+layout(push_constant) uniform Push {
+    uint case_count;
+} pc;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.case_count) {
+        return;
+    }
+    vec3 position = in_positions.values[index].xyz;
+    vec3 velocity = in_velocities.values[index].xyz;
+    vec4 params = in_params.values[index];
+    uint volume = uint(params.x);
+
+    vec2 interval = whale_mesh_sdf_narrow_sample(volume, position);
+    vec3 normal = vec3(0.0);
+    vec3 pushed_position = position;
+    vec3 pushed_velocity = velocity;
+    bool hit = whale_mesh_sdf_narrow_push(volume, mat4(1.0), pushed_position, pushed_velocity,
+                                          params.y, params.z, normal);
+
+    const uint base = index * 4u;
+    out_results.values[base + 0u] = vec4(interval, interval.x < 0.0 ? 1.0 : 0.0, 0.0);
+    out_results.values[base + 1u] = vec4(pushed_position, hit ? 1.0 : 0.0);
+    out_results.values[base + 2u] = vec4(pushed_velocity, 0.0);
+    out_results.values[base + 3u] = vec4(normal, 0.0);
+}

@@ -1,0 +1,159 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Glint L2 one-bounce radiosity. One invocation owns one card-space probe (16 x 16 probes at
+// 8-texel spacing). Nine cosine-weighted rays per probe; a hit samples the surface cache (with the
+// L1 probe field as the fallback radiance), a miss samples the L1 field. The result is projected
+// to four L1 SH coefficients and written to the probe buffer. The integration pass turns those
+// coefficients into the quarter-resolution indirect atlas.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#include "glint_surface.glsl"
+
+float glint_radical(uint bits) {
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return float(bits) * 2.3283064365386963e-10;
+}
+
+vec3 glint_hit_radiance(vec3 origin, vec3 direction, out float distance) {
+    vec3 normal;
+    uint box;
+    distance = max(sp.ambient.w, 1.0);
+    bool hit = glint_trace_boxes(origin, direction, distance, distance, normal, box);
+    if (!hit) {
+        return clamp(glint_fallback_e_over_pi(origin + direction * 4.0, direction), vec3(0.0),
+                     vec3(sp.sun_direction.w));
+    }
+    vec3 hit_position = origin + direction * distance;
+    vec3 albedo = glint_box_albedo(box);
+    vec3 radiance;
+    vec3 cache_albedo;
+    float cache_depth;
+    vec3 cache_normal = normal;
+    if (glint_sample_cache_radiance(hit_position + normal * 0.03, cache_normal, radiance,
+                                    cache_albedo, cache_depth)) {
+        radiance = max(radiance, vec3(0.0));
+    } else {
+        radiance = albedo * glint_fallback_e_over_pi(hit_position + normal * 0.03, normal);
+    }
+    vec3 sun_direction = normalize(sp.sun_direction.xyz);
+    float no_l = max(dot(normal, sun_direction), 0.0);
+    bool shadowed = no_l > 0.0 &&
+                    glint_scene_occluded(hit_position + normal * 0.03, sun_direction,
+                                         max(sp.ambient.w, 1.0));
+    vec3 sun = shadowed ? vec3(0.0) : sp.sun_color.rgb * no_l;
+    // Local lights bounce too (GIP-5). Same E -> E/pi reduction as the sun term so the two add up
+    // without a scale mismatch.
+    sun += glint_local_direct_irradiance(hit_position + normal * 0.03, normal);
+    radiance += albedo * (sun / GLINT_SURFACE_PI);
+    radiance += vec3(glint_box_emissive(box));
+    return clamp(radiance, vec3(0.0), vec3(sp.sun_direction.w));
+}
+
+void main() {
+    if (gl_WorkGroupID.z >= sp.radiosity.y) {
+        return;
+    }
+    uint card = sp.radiosity.x + gl_WorkGroupID.z;
+    if (card >= sp.counts.x) {
+        return;
+    }
+    if (glint_page_level(card) != 0u) {
+        return;
+    }
+    uint probes_per_axis = sp.tracing.y;
+    uint px = gl_LocalInvocationID.x;
+    uint py = gl_LocalInvocationID.y;
+    if (px >= probes_per_axis || py >= probes_per_axis) {
+        return;
+    }
+    uint global_probe = (card * probes_per_axis + py) * probes_per_axis + px;
+    uint frame = uint(sp.camera_position.w);
+
+    vec3 normal = glint_card_normal(card);
+    vec3 axis_u = glint_card_axis_u(card);
+    vec3 axis_v = glint_card_axis_v(card);
+    vec2 uv = (vec2(float(px), float(py)) + 0.5) / float(probes_per_axis);
+    vec3 position = glint_card_position(card, uv, 0.0) + normal * 0.02;
+
+    vec3 coefficients[4];
+    coefficients[0] = vec3(0.0);
+    coefficients[1] = vec3(0.0);
+    coefficients[2] = vec3(0.0);
+    coefficients[3] = vec3(0.0);
+    const float sh_scale = 2.0 * GLINT_SURFACE_PI / 16.0;
+
+    for (uint ray = 0u; ray < 16u; ++ray) {
+        uint seed = glint_hash_u32(0x51ED270Bu ^ (global_probe * 0x9E3779B9u) ^ (frame * 0x85EBCA6Bu));
+        float rotation = float(seed & 0xFFFFu) / 65536.0;
+        uint ix = ray % 4u;
+        uint iy = ray / 4u;
+        float z = (float(iy) + 0.5) / 4.0;
+        float u2 = fract((float(ix) + 0.5) / 4.0 + rotation);
+        float radius = sqrt(max(1.0 - z * z, 0.0));
+        float phi = 2.0 * GLINT_SURFACE_PI * u2;
+        vec3 local = vec3(radius * cos(phi), radius * sin(phi), z);
+        vec3 direction = axis_u * local.x + axis_v * local.y + normal * local.z;
+        float distance;
+        vec3 radiance = glint_hit_radiance(position, direction, distance);
+        float basis[4] = float[4](0.282095, 0.488603 * local.y, 0.488603 * local.z,
+                                  0.488603 * local.x);
+        for (uint coefficient = 0u; coefficient < 4u; ++coefficient) {
+            coefficients[coefficient] += radiance * (basis[coefficient] * sh_scale);
+        }
+    }
+
+    uint base = glint_probe_base(card, px, py);
+    // P1 temporal accumulation of the card-space radiosity probe. The retained fraction comes
+    // from --glint-history; a recaptured card or an abrupt change in the DC coefficient resets the
+    // history so a moving light cannot leave a ghost, while a bounded new-data weight guarantees
+    // convergence even when only four cards are traced per frame. Without --glint-denoise the
+    // pass keeps the R12 behaviour: the fresh coefficients replace the buffer verbatim.
+    if ((sp.counts.w & 8u) == 0u) {
+        glint_probe_write(base, 0u, coefficients[0]);
+        glint_probe_write(base, 1u, coefficients[1]);
+        glint_probe_write(base, 2u, coefficients[2]);
+        glint_probe_write(base, 3u, coefficients[3]);
+        return;
+    }
+    float history_weight = clamp(uintBitsToFloat(sp.radiosity.z), 0.0, 0.95);
+    float history_reset = clamp(uintBitsToFloat(sp.radiosity.w), 0.0, 1.0);
+    float alpha = clamp(max(1.0 - history_weight, 0.02), 0.02, 1.0);
+    bool reset = history_weight <= 0.0 || glint_card_captured(card);
+    vec3 previous_dc = glint_probe_read(base, 0u);
+    float previous_luma = dot(max(previous_dc, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+    float current_luma = dot(max(coefficients[0], vec3(0.0)),
+                             vec3(0.2126, 0.7152, 0.0722));
+    if (any(isnan(previous_dc)) || any(isinf(previous_dc))) {
+        reset = true;
+    }
+    if (!reset && previous_luma <= 1.0e-5 && current_luma > 1.0e-5) {
+        reset = true;
+    }
+    if (!reset && history_reset > 0.0) {
+        float largest = max(max(previous_luma, current_luma), 1.0e-3);
+        reset = abs(current_luma - previous_luma) > history_reset * largest + 0.01;
+    }
+    for (uint coefficient = 0u; coefficient < 4u; ++coefficient) {
+        vec3 value = coefficients[coefficient];
+        if (reset) {
+            value = coefficients[coefficient];
+        } else {
+            vec3 previous = glint_probe_read(base, coefficient);
+            if (any(isnan(previous)) || any(isinf(previous))) {
+                value = coefficients[coefficient];
+            } else if (any(isnan(value)) || any(isinf(value))) {
+                value = previous;
+            } else {
+                value = mix(previous, value, alpha);
+            }
+        }
+        glint_probe_write(base, coefficient, clamp(value, vec3(-256.0), vec3(256.0)));
+    }
+}
+

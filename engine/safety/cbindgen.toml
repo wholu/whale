@@ -1,0 +1,9 @@
+language = "C"
+header = "/* Generated from engine/safety/src/lib.rs by cbindgen. */"
+include_guard = "WHALE_SAFETY_ABI_H"
+cpp_compat = true
+usize_is_size_t = true
+style = "type"
+
+[parse]
+parse_deps = false

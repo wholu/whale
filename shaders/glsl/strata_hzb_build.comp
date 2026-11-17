@@ -1,0 +1,105 @@
+#version 450
+
+// Strata hierarchical-Z build. One invocation per texel of one level; the host dispatches every
+// level in order with a compute barrier between them.
+//
+// Level 0 samples the scene depth (standard [0, 1] clip depth, 0 = near). With a half-resolution
+// mip 0 (pc.b.w bit 1) each texel reduces the 2 x 2 full-resolution block at 2 * position, using
+// pc.b.y/pc.b.z as the sampled extent; without it, one texel reads one depth sample. Each later
+// level reduces a 2 x 2 block of the previous level. A texel stores (min, max) depth and is
+// *complete* only when all covered children are complete and non-empty. Empty/incomplete texels
+// store (1, 0); the cull shader treats max == 0 as "cannot occlude". Requiring complete coverage
+// is what makes the occlusion test conservative at silhouettes and disocclusions: a cell that
+// contains any sky pixel must not reject a box behind the far surface.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer StrataHzb {
+    vec2 texels[]; // x = min depth, y = max depth (0 = incomplete/empty)
+} hzb;
+
+layout(set = 0, binding = 1) uniform sampler2D depth_tex;
+
+// Dynamic-occluder mask (lane C.5a). The host projects this frame's moving items into mip 0 tile
+// ranges; a tile inside one of them is stamped incomplete, which the reduction below already
+// propagates: a parent is complete only when all children are, so the whole subtree above a moving
+// occluder stops occluding. Header.x is the rect count (0 = mask off, the pre-C.5a pyramid).
+layout(set = 0, binding = 2, std430) readonly buffer StrataDynamicMask {
+    uvec4 header;
+    uvec4 rects[];
+} dynamic_mask;
+
+bool tile_is_dynamic(uvec2 position) {
+    const uint count = dynamic_mask.header.x;
+    for (uint index = 0u; index < count; ++index) {
+        const uvec4 rect = dynamic_mask.rects[index];
+        if (position.x >= rect.x && position.x <= rect.z && position.y >= rect.y &&
+            position.y <= rect.w) {
+            return true;
+        }
+    }
+    return false;
+}
+
+layout(push_constant) uniform StrataHzbPush {
+    uvec4 a; // level, width, height, destination texel offset
+    uvec4 b; // previous level offset, previous width, previous height, flags (1 = enabled, 2 = half mip 0)
+} pc;
+
+const float kEmptyDepth = 0.99999;
+
+void main() {
+    if ((pc.b.w & 1u) == 0u) {
+        return;
+    }
+    uvec2 position = gl_GlobalInvocationID.xy;
+    if (position.x >= pc.a.y || position.y >= pc.a.z) {
+        return;
+    }
+    uint destination = pc.a.w + position.y * pc.a.y + position.x;
+    if (pc.a.x == 0u) {
+        vec2 block = ((pc.b.w & 2u) != 0u) ? vec2(2.0) : vec2(1.0);
+        float minimum = 1.0;
+        float maximum = 0.0;
+        bool complete = true;
+        for (uint oy = 0u; oy < uint(block.y); ++oy) {
+            for (uint ox = 0u; ox < uint(block.x); ++ox) {
+                ivec2 sample_position = ivec2(position) * ivec2(block) + ivec2(ox, oy);
+                sample_position =
+                    min(sample_position, ivec2(int(pc.b.y) - 1, int(pc.b.z) - 1));
+                float depth = texelFetch(depth_tex, sample_position, 0).r;
+                if (!(depth < kEmptyDepth) || depth < 0.0) {
+                    complete = false;
+                } else {
+                    minimum = min(minimum, depth);
+                    maximum = max(maximum, depth);
+                }
+            }
+        }
+        // A tile under a moving occluder must never claim to occlude: the depth it stores is from
+        // last frame, so rejecting against it would hide clusters the object has already left.
+        if (complete && tile_is_dynamic(position)) {
+            complete = false;
+        }
+        hzb.texels[destination] = complete ? vec2(minimum, maximum) : vec2(1.0, 0.0);
+        return;
+    }
+
+    float minimum = 1.0;
+    float maximum = 0.0;
+    bool complete = true;
+    for (uint oy = 0u; oy < 2u; ++oy) {
+        for (uint ox = 0u; ox < 2u; ++ox) {
+            uint x = min(position.x * 2u + ox, pc.b.y - 1u);
+            uint y = min(position.y * 2u + oy, pc.b.z - 1u);
+            vec2 source = hzb.texels[pc.b.x + y * pc.b.y + x];
+            minimum = min(minimum, source.x);
+            if (source.y <= 0.0) {
+                complete = false;
+            } else {
+                maximum = max(maximum, source.y);
+            }
+        }
+    }
+    hzb.texels[destination] = complete ? vec2(minimum, maximum) : vec2(1.0, 0.0);
+}

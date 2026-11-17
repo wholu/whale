@@ -1,0 +1,216 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Low-resolution volumetric height fog. One invocation per screen froxel column marchs the full
+// visible ray and writes a cumulative in-scattering/transmittance pair per depth slice into an
+// 8x8 atlas of 2D tiles (the RHI has no 3D textures). The composite pass applies the result.
+//
+// Units: metres for world positions, density is extinction per metre at y = 0.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform FogUniforms {
+    vec4 camera_position;  // xyz
+    vec4 camera_forward;   // xyz, tan_half_fov
+    vec4 camera_right;     // xyz * tan_half_fov * aspect
+    vec4 camera_up;        // xyz * tan_half_fov
+    vec4 sun_direction;    // xyz, illuminance
+    vec4 sun_color;        // rgb, mie phase g
+    vec4 fog_params;       // density, scale height, max distance, near
+    vec4 fog_scatter;      // albedo rgb, anisotropy
+    vec4 grid;             // width, height, slices, noise scale
+    vec4 atlas;            // tile columns, tile rows, tile width, tile height
+    vec4 misc;             // near plane, far plane, ambient, enabled
+    vec4 lfv_params;       // tile pixel size, tiles x, tiles y, max per tile
+    vec4 lfv_misc;         // global start, enabled, max density, record count
+    // x holds the froxel filtering quality the composite reads; the march itself is
+    // unaffected. Declared here because both stages share one uniform block.
+    vec4 filtering;
+} fog;
+
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D fog_atlas;
+
+#include "local_fog_volume.glsl"
+
+const float PI = 3.14159265358979323846;
+
+float hash13(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float value_noise(vec3 p) {
+    const vec3 cell = floor(p);
+    const vec3 f = fract(p);
+    const vec3 blend = f * f * (3.0 - 2.0 * f);
+    const float c000 = hash13(cell + vec3(0.0, 0.0, 0.0));
+    const float c100 = hash13(cell + vec3(1.0, 0.0, 0.0));
+    const float c010 = hash13(cell + vec3(0.0, 1.0, 0.0));
+    const float c110 = hash13(cell + vec3(1.0, 1.0, 0.0));
+    const float c001 = hash13(cell + vec3(0.0, 0.0, 1.0));
+    const float c101 = hash13(cell + vec3(1.0, 0.0, 1.0));
+    const float c011 = hash13(cell + vec3(0.0, 1.0, 1.0));
+    const float c111 = hash13(cell + vec3(1.0, 1.0, 1.0));
+    const float x00 = mix(c000, c100, blend.x);
+    const float x10 = mix(c010, c110, blend.x);
+    const float x01 = mix(c001, c101, blend.x);
+    const float x11 = mix(c011, c111, blend.x);
+    const float y0 = mix(x00, x10, blend.y);
+    const float y1 = mix(x01, x11, blend.y);
+    return mix(y0, y1, blend.z);
+}
+
+float mie_phase(float g, float cos_theta) {
+    const float g2 = g * g;
+    const float k = (3.0 / (8.0 * PI)) * (1.0 - g2) / (2.0 + g2);
+    const float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-4);
+    return k * (1.0 + cos_theta * cos_theta) / (denom * sqrt(denom));
+}
+
+void write_slice(ivec2 atlas_base, int slice, vec3 scatter, float transmittance, ivec2 tile_size) {
+    const int tile_x = slice % int(fog.atlas.x);
+    const int tile_y = slice / int(fog.atlas.x);
+    const ivec2 pixel = ivec2(tile_x * tile_size.x, tile_y * tile_size.y) + atlas_base;
+    imageStore(fog_atlas, pixel, vec4(scatter, transmittance));
+}
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const int width = int(fog.grid.x);
+    const int height = int(fog.grid.y);
+    const int slices = int(fog.grid.z);
+    if (pixel.x >= width || pixel.y >= height) {
+        return;
+    }
+
+    const vec2 uv = (vec2(pixel) + 0.5) / vec2(width, height);
+    const vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const vec3 camera = fog.camera_position.xyz;
+    const vec3 direction =
+        normalize(fog.camera_forward.xyz + fog.camera_right.xyz * ndc.x + fog.camera_up.xyz * ndc.y);
+    const vec3 sun_dir = normalize(fog.sun_direction.xyz);
+    const float sun_illuminance = fog.sun_direction.w;
+    const vec3 sun_rgb = max(fog.sun_color.rgb, vec3(0.0)) * sun_illuminance;
+    const vec3 albedo = max(fog.fog_scatter.rgb, vec3(0.0));
+    const float phase = mie_phase(fog.sun_color.w, dot(direction, sun_dir));
+    const float density_scale = fog.fog_params.x;
+    const float scale_height = max(fog.fog_params.y, 1.0);
+    const float near_distance = max(fog.fog_params.w, 0.001);
+    const float far_distance = max(fog.fog_params.z, near_distance + 1.0);
+    const float ratio = far_distance / near_distance;
+    const int substeps = 4;
+    const float noise_scale = max(fog.grid.w, 1.0e-4);
+    const float ambient = max(fog.misc.z, 0.0);
+
+    const ivec2 atlas_base = pixel;
+    const ivec2 tile_size = ivec2(int(fog.atlas.z), int(fog.atlas.w));
+
+    const bool local_fog_enabled = fog.lfv_misc.y > 0.5;
+    const int lfv_stride = 1 + int(fog.lfv_params.w);
+    const ivec2 lfv_resolution =
+        ivec2(max(int(fog.lfv_params.y), 1), max(int(fog.lfv_params.z), 1));
+    const ivec2 lfv_tile =
+        clamp(pixel / ivec2(max(int(fog.lfv_params.x), 1)), ivec2(0), lfv_resolution - ivec2(1));
+    const int lfv_tile_base = (lfv_tile.y * lfv_resolution.x + lfv_tile.x) * lfv_stride;
+    uint lfv_count = 0u;
+    if (local_fog_enabled &&
+        uint(lfv_tile_base) < local_fog_tiles.tiles.length()) {
+        lfv_count = min(local_fog_tiles.tiles[lfv_tile_base], uint(fog.lfv_params.w));
+        lfv_count = min(lfv_count, uint(fog.lfv_misc.w));
+    }
+
+    vec3 scatter = vec3(0.0);
+    float transmittance = 1.0;
+    float slice_start = near_distance;
+    const float slice_ratio = pow(ratio, 1.0 / float(slices));
+    for (int slice = 0; slice < slices; ++slice) {
+        const float slice_end =
+            slice + 1 < slices ? slice_start * slice_ratio : far_distance;
+        const float dt = (slice_end - slice_start) / float(substeps);
+
+        // Noise is sampled once per slice: the low-resolution fog does not need per-step detail
+        // and this keeps the march cheap on the UHD reference device.
+        const vec3 noise_position =
+            (camera + direction * (0.5 * (slice_start + slice_end))) * noise_scale;
+        const float noise = value_noise(noise_position);
+        const float density = density_scale * (0.55 + 0.75 * noise);
+
+        if (local_fog_enabled) {
+            // Combined media: the global height fog and every tile-local volume contribute an
+            // extinction and a scattering coefficient, so the energy-conserving integral
+            // `source * (1 - exp(-sigma * dt)) / sigma` uses the summed extinction.
+            for (int step = 0; step < substeps; ++step) {
+                const float t = slice_start + (float(step) + 0.5) * dt;
+                const float height = camera.y + direction.y * t;
+                const vec3 world_position = camera + direction * t;
+
+                float sigma = density * exp(-max(height, 0.0) / scale_height);
+                vec3 source = (sun_rgb * (phase * 0.12) + vec3(ambient)) * albedo * sigma;
+
+                const float step_front = t - 0.5 * dt;
+                const float step_back = t + 0.5 * dt;
+                for (uint entry = 0u; entry < lfv_count; ++entry) {
+                    const uint list_slot = uint(lfv_tile_base + 1) + entry;
+                    if (list_slot >= local_fog_tiles.tiles.length()) {
+                        break;
+                    }
+                    const uint index = local_fog_tiles.tiles[list_slot];
+                    const float start = max(fog.lfv_misc.x, local_fog_start(index));
+                    if (step_back < start) {
+                        continue;
+                    }
+                    // Ramp over the march step that straddles the start distance, the analogue of
+                    // the reference's soft density scale inside one froxel cell.
+                    float ramp = 1.0;
+                    if (step_front < start) {
+                        ramp = clamp((step_back - start) / max(dt, 1.0e-4), 0.0, 1.0);
+                    }
+
+                    const LocalFogMedium medium = local_fog_medium(index, world_position);
+                    const float lfv_sigma =
+                        min(medium.extinction, max(fog.lfv_misc.z, 0.0)) * ramp;
+                    if (lfv_sigma <= 0.0 || index >= uint(local_fog_records.records.length())) {
+                        continue;
+                    }
+                    const LocalFogVolumeRecord record = local_fog_records.records[index];
+                    const float lfv_phase =
+                        local_fog_phase(record.extinction_phase.w, dot(direction, sun_dir));
+                    const vec3 lighting = sun_rgb * lfv_phase + vec3(ambient);
+                    source += lfv_sigma * (record.albedo.rgb * lighting + record.emissive.rgb);
+                    sigma += lfv_sigma;
+                }
+
+                const float step_transmittance = exp(-sigma * dt);
+                const vec3 step_scatter =
+                    source * (1.0 - step_transmittance) / max(sigma, 1.0e-5);
+                scatter += transmittance * step_scatter;
+                transmittance *= step_transmittance;
+            }
+        } else {
+            for (int step = 0; step < substeps; ++step) {
+                const float t = slice_start + (float(step) + 0.5) * dt;
+                const float height = camera.y + direction.y * t;
+                if (density <= 0.0) {
+                    continue;
+                }
+                const float local_density = density * exp(-max(height, 0.0) / scale_height);
+                const float sigma = local_density;
+                const float step_transmittance = exp(-sigma * dt);
+                const vec3 step_scatter =
+                    (sun_rgb * (phase * 0.12) + vec3(ambient)) * albedo * (1.0 - step_transmittance);
+                scatter += transmittance * step_scatter;
+                transmittance *= step_transmittance;
+            }
+        }
+
+        write_slice(atlas_base, slice, scatter, transmittance, tile_size);
+        slice_start = slice_end;
+        if (transmittance < 0.002) {
+            // Fill the remaining slices so the composite never samples stale data.
+            for (int rest = slice + 1; rest < slices; ++rest) {
+                write_slice(atlas_base, rest, scatter, transmittance, tile_size);
+            }
+            break;
+        }
+    }
+}

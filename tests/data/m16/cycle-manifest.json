@@ -1,0 +1,17 @@
+{
+  "package": "m16-cycle",
+  "assets": [
+    {
+      "name": "a",
+      "type": "mesh",
+      "source": "cube.gltf",
+      "dependencies": ["b"]
+    },
+    {
+      "name": "b",
+      "type": "mesh",
+      "source": "cube.gltf",
+      "dependencies": ["a"]
+    }
+  ]
+}

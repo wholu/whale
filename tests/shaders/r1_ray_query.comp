@@ -1,0 +1,32 @@
+#version 460
+
+// R1 guarded GPU test: one ray against a one-triangle TLAS. The shader is intentionally tiny so
+// the test proves the acceleration-structure build, descriptor wiring and rayQueryEXT dispatch,
+// not a lighting effect. It is only compiled for the RHI GPU test lane.
+
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) uniform accelerationStructureEXT scene;
+layout(binding = 1, std430) writeonly buffer Result {
+    vec4 value;
+} output_data;
+
+void main() {
+    // The triangle lies in z = 0; start two units in front of it along -z.
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                          0xFFu, vec3(0.0, 0.0, -2.0), 0.001, vec3(0.0, 0.0, 1.0), 100.0);
+    while (rayQueryProceedEXT(query)) {
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(query, true) ==
+        gl_RayQueryCommittedIntersectionTriangleEXT) {
+        const float distance = rayQueryGetIntersectionTEXT(query, true);
+        const int instance = rayQueryGetIntersectionInstanceCustomIndexEXT(query, true);
+        output_data.value = vec4(distance, float(instance), 1.0, 1.0);
+    } else {
+        output_data.value = vec4(0.0);
+    }
+}

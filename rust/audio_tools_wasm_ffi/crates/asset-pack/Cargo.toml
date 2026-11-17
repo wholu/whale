@@ -1,0 +1,19 @@
+[package]
+name = "whale-asset-pack"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Minimal asset packaging CLI: stored-block gzip, per-file CRC-32, package checksum, dry-run"
+license-file = "../../../../LICENSE"
+publish = false
+
+[lib]
+name = "whale_asset_pack"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wpack"
+path = "src/main.rs"
+
+[dependencies]
+whale-dsp-core = { path = "../dsp-core" }

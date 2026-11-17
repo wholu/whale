@@ -1,0 +1,25 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// The CLOUD_PER_SAMPLE_ATMOSPHERE_TRANSMITTANCE permutation of the cloud trace.
+//
+// sets `CloudPerSampleAtmosphereTransmittance` from
+// `ShouldUsePerSampleAtmosphereTransmittance` (VolumetricCloudRendering.cpp:493-497 and
+// 2447), and the permutation flips three things inside VolumetricCloud.usf:
+//   * the light becomes `AtmosphereLightIlluminanceOuterSpace` instead of the
+//     on-ground post-transmittance value (VolumetricCloud.usf:620-624),
+//   * every trace sample re-evaluates `AtmosphereTransmittanceToLight0` through
+//     `GetAtmosphereTransmittance` - the analytic planet shadow plus a transmittance
+//     LUT lookup (VolumetricCloud.usf:869-873),
+//   * the term multiplies `PMC.TransmittanceToLight0[ms]`, i.e. the phase term only;
+//     the distant/ambient luminance is not attenuated (VolumetricCloud.usf:1311-1321).
+//
+// This project keeps the same shape: the default shader is untouched so the
+// disabled path stays byte-identical, and this file only defines the permutation
+// macro before including the shared body. The CPU mirror lives in
+// engine/renderer/src/CloudPerSampleTransmittance.cpp and the trace entry
+// `trace_cloud_ray(..., CloudPerSampleTransmittanceParams)`.
+#define WHALE_CLOUD_PER_SAMPLE_TRANSMITTANCE 1
+#include "volumetric_cloud_march.glsl"
+
+void main() { volumetric_cloud_march(gl_GlobalInvocationID); }

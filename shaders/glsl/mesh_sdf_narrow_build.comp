@@ -1,0 +1,358 @@
+#version 450
+
+// GPU narrow-band distance build for the opt-in flat sparse band.
+//
+// Each invocation owns one voxel of the dense grid (dims.x * dims.y * dims.z)
+// and computes, on the GPU, the full voxel payload the CPU oracle stores: the
+// exact signed distance (solid-angle winding sign), the per-voxel conservative
+// error bound, and the outward normal of the nearest triangle. The host compacts
+// the entries whose magnitude is within the band and compares that set with the
+// CPU oracle (whale::ember::build_mesh_sdf_narrow_band), so both the voxel SET
+// and every stored field are GPU-derived.
+//
+// read-only contract reference from the repo's own narrow-band
+// builder in engine/ember/src/MeshSdf.cpp (kNarrowInsideThreshold,
+// kNarrowDenseReference, cell_radius, the density-driven error inflation and the
+
+// included and no resources/ file is read.
+//
+// Scope: this is the DISTANCE + SIGN + ERROR + NORMAL build. The compaction
+// appends into the capped list, and the host sorts the readback by the band's
+// packed key - the same rule the CPU builder uses - before the band is uploaded.
+// EmberPass consumes the result when EmberSettings::sdf_narrow_band_gpu_build is
+// on; with the flag off nothing dispatches this module and the CPU-built band is
+// uploaded exactly as before.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Two vec4 per dense voxel:
+//   [2*i + 0] = (x, y, z, signed distance)
+//   [2*i + 1] = (error, normal.x, normal.y, normal.z)
+// Only written in dense mode (push.mode == 0).
+layout(set = 0, binding = 0, std430) writeonly buffer Out {
+    vec4 values[];
+} out_voxels;
+
+layout(set = 0, binding = 1, std430) readonly buffer Positions {
+    vec4 values[];
+} in_positions;
+
+layout(set = 0, binding = 2, std430) readonly buffer Indices {
+    uint values[];
+} in_indices;
+
+// x = bounds_min, y = bounds_max, z = voxel_size.xyz + band_width.w,
+// w = dims.xyz + triangle_count.w
+layout(set = 0, binding = 3, std430) readonly buffer Grid {
+    vec4 values[];
+} in_grid;
+
+// Compacted append path (push.mode == 1): one atomic counter plus a capped list
+// of the same two vec4 per STORED voxel. This is the production-shaped form: the
+// pass emits only the band, so the readback is the band and not the dense grid.
+layout(set = 0, binding = 4, std430) buffer Counter {
+    uint values[];
+} io_counter;
+
+layout(set = 0, binding = 5, std430) writeonly buffer Compact {
+    vec4 values[];
+} out_compact;
+
+// Broad phase (push.mode == 2): a bitmap with one bit per dense voxel, marked by
+// every triangle's voxel-space AABB expanded by (band + cell radius). The narrow
+// phase then early-outs on a clear bit, so a dispatch only evaluates the cells a
+// triangle actually reaches.
+layout(set = 0, binding = 6, std430) buffer Bitmap {
+    uint values[];
+} io_bitmap;
+
+layout(push_constant) uniform Push {
+    uint voxel_count;
+    uint mode;
+    uint compact_capacity;
+} pc;
+
+// Whale's kNarrowInsideThreshold: |winding| above this is inside.
+const float kNarrowInsideThreshold = 6.28318530717958647692;
+// Whale's kNarrowDenseReference: triangles within one cell radius that count as
+// "dense".
+const float kNarrowDenseReference = 8.0;
+
+// Standard exact point-triangle distance (Ericson, Real-Time Collision
+// Detection), for GLSL: barycentric projection onto the triangle
+// plane, clamped to the triangle, then the distance to that clamped point.
+float point_triangle_distance(vec3 p, vec3 a, vec3 b, vec3 c) {
+    const vec3 ab = b - a;
+    const vec3 ac = c - a;
+    const vec3 ap = p - a;
+    const float d1 = dot(ab, ap);
+    const float d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) {
+        return length(ap);
+    }
+
+    const vec3 bp = p - b;
+    const float d3 = dot(ab, bp);
+    const float d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) {
+        return length(bp);
+    }
+
+    const float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        const float v = d1 / (d1 - d3);
+        return length(a + ab * v - p);
+    }
+
+    const vec3 cp = p - c;
+    const float d5 = dot(ab, cp);
+    const float d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) {
+        return length(cp);
+    }
+
+    const float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        const float w = d2 / (d2 - d6);
+        return length(a + ac * w - p);
+    }
+
+    const float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return length(b + (c - b) * w - p);
+    }
+
+    const float denom = 1.0 / (va + vb + vc);
+    const float v = vb * denom;
+    const float w = vc * denom;
+    return length(a + ab * v + ac * w - p);
+}
+
+// Signed solid angle of the triangle seen from `point`, in steradians. The sum
+// over a closed, outward-oriented mesh is +/-4*pi inside and ~0 outside.
+// Whale accumulates in f64 on the CPU for deterministic bytes; this pass uses
+// f32 because the software RHI device has no float64 support. The inside test is
+// a threshold of 2*pi against a ~4*pi (inside) or ~0 (outside) sum, so the float
+// rounding over a dozen triangles (relative error ~1e-6) cannot flip it.
+float triangle_solid_angle(vec3 point, vec3 a, vec3 b, vec3 c) {
+    const vec3 pa = a - point;
+    const vec3 pb = b - point;
+    const vec3 pc = c - point;
+    const float la = length(pa);
+    const float lb = length(pb);
+    const float lc = length(pc);
+    if (!(la > 0.0) || !(lb > 0.0) || !(lc > 0.0)) {
+        return 0.0;
+    }
+    const float numerator = pa.x * (pb.y * pc.z - pb.z * pc.y) +
+                            pa.y * (pb.z * pc.x - pb.x * pc.z) +
+                            pa.z * (pb.x * pc.y - pb.y * pc.x);
+    const float denominator = la * lb * lc + dot(pa, pb) * lc + dot(pb, pc) * la +
+                              dot(pc, pa) * lb;
+    if (denominator == 0.0) {
+        return 0.0;
+    }
+    // Two-argument atan, like the CPU's std::atan2: the one-argument form loses
+    // the quadrant when the denominator is negative, which inverts the solid
+    // angle's sign and therefore the inside/outside test.
+    return 2.0 * atan(numerator, denominator);
+}
+
+// Distance from `point` to a triangle's axis-aligned box, used for the density
+// count. Zero when the point is inside the box.
+float aabb_distance(vec3 point, vec3 box_min, vec3 box_max) {
+    const vec3 clamped = clamp(point, box_min, box_max);
+    return length(point - clamped);
+}
+
+vec3 safe_unit(vec3 value, vec3 fallback) {
+    const float length_squared = dot(value, value);
+    if (isnan(value.x) || isnan(value.y) || isnan(value.z) || length_squared <= 1.0e-12) {
+        return fallback;
+    }
+    return value * inversesqrt(length_squared);
+}
+
+// Voxel-space coordinate of `value`, clamped into [0, dimension - 1]. Matches
+// the CPU builder's clamp_axis: floor of the grid-relative position, a negative
+// or non-finite result pinned to 0.
+uint clamp_axis(float value, float minimum, float size, uint dimension) {
+    if (!(size > 0.0) || !(dimension > 0u)) {
+        return 0u;
+    }
+    const float relative = (value - minimum) / size;
+    if (isnan(relative)) {
+        return 0u;
+    }
+    const float floored = floor(relative);
+    if (floored < 0.0) {
+        return 0u;
+    }
+    return uint(min(floored, float(dimension - 1u)));
+}
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    const uvec3 dims = uvec3(in_grid.values[3].xyz);
+    const uint triangle_count = uint(in_grid.values[3].w);
+
+    // Broad phase (push.voxel_count == 0): one invocation per triangle marks the
+    // voxel-space AABB expanded by (band + cell radius), the same expansion the
+    // CPU builder uses to build its candidate list.
+    if (pc.voxel_count == 0u) {
+        if (index >= triangle_count) {
+            return;
+        }
+        const vec3 bounds_min = in_grid.values[0].xyz;
+        const vec3 voxel_size = in_grid.values[2].xyz;
+        const float cell_radius = 0.5 * length(voxel_size);
+        const float expand = in_grid.values[2].w + cell_radius;
+
+        const uint i0 = in_indices.values[index * 3u + 0u];
+        const uint i1 = in_indices.values[index * 3u + 1u];
+        const uint i2 = in_indices.values[index * 3u + 2u];
+        const vec3 a = in_positions.values[i0].xyz;
+        const vec3 b = in_positions.values[i1].xyz;
+        const vec3 c = in_positions.values[i2].xyz;
+        const vec3 box_min = min(min(a, b), c);
+        const vec3 box_max = max(max(a, b), c);
+
+        const uint x0 = clamp_axis(box_min.x - expand, bounds_min.x, voxel_size.x, dims.x);
+        const uint x1 = clamp_axis(box_max.x + expand, bounds_min.x, voxel_size.x, dims.x);
+        const uint y0 = clamp_axis(box_min.y - expand, bounds_min.y, voxel_size.y, dims.y);
+        const uint y1 = clamp_axis(box_max.y + expand, bounds_min.y, voxel_size.y, dims.y);
+        const uint z0 = clamp_axis(box_min.z - expand, bounds_min.z, voxel_size.z, dims.z);
+        const uint z1 = clamp_axis(box_max.z + expand, bounds_min.z, voxel_size.z, dims.z);
+
+        for (uint z = z0; z <= z1; ++z) {
+            for (uint y = y0; y <= y1; ++y) {
+                for (uint x = x0; x <= x1; ++x) {
+                    const uint voxel = (z * dims.y + y) * dims.x + x;
+                    atomicOr(io_bitmap.values[voxel >> 5u], 1u << (voxel & 31u));
+                }
+            }
+        }
+        return;
+    }
+
+    if (index >= pc.voxel_count) {
+        return;
+    }
+
+    // Candidate-indexed narrow phase (mode 3): `index` is the ordinal of a CANDIDATE
+    // voxel, not a dense index. Resolving it walks the bitmap's set bits in order,
+    // so the dispatch is sized by the candidate count rather than the dense grid.
+    // The bitmap covers the DENSE grid, so its word count comes from dims rather
+    // than from pc.voxel_count, which the candidate count replaces in this mode.
+    uint dense_index = index;
+    if (pc.mode == 3u) {
+        uint ordinal = index;
+        uint voxel = 0u;
+        bool resolved = false;
+        const uint word_count = (dims.x * dims.y * dims.z + 31u) / 32u;
+        for (uint word = 0u; word < word_count; ++word) {
+            const uint bits = io_bitmap.values[word];
+            const uint count = bitCount(bits);
+            if (ordinal < count) {
+                uint remaining = ordinal;
+                for (uint bit = 0u; bit < 32u; ++bit) {
+                    if ((bits & (1u << bit)) != 0u) {
+                        if (remaining == 0u) {
+                            voxel = word * 32u + bit;
+                            resolved = true;
+                            break;
+                        }
+                        --remaining;
+                    }
+                }
+                break;
+            }
+            ordinal -= count;
+        }
+        if (!resolved) {
+            return;
+        }
+        dense_index = voxel;
+    } else if (pc.mode == 2u &&
+               (io_bitmap.values[dense_index >> 5u] & (1u << (dense_index & 31u))) == 0u) {
+        // Dense dispatch with the broad phase gated on: a cell no triangle reaches
+        // is skipped before any distance work.
+        return;
+    }
+
+    const uint x = dense_index % dims.x;
+    const uint y = (dense_index / dims.x) % dims.y;
+    const uint z = dense_index / (dims.x * dims.y);
+
+    const vec3 bounds_min = in_grid.values[0].xyz;
+    const vec3 voxel_size = in_grid.values[2].xyz;
+    const vec3 centre = bounds_min + voxel_size * (vec3(x, y, z) + 0.5);
+    // Half cell diagonal: Whale's cell_radius is 0.5 * length(voxel_size).
+    const float cell_radius = 0.5 * length(voxel_size);
+
+    float nearest = 1.0e30;
+    vec3 nearest_normal = vec3(0.0);
+    float winding_sum = 0.0;
+    float nearby_triangles = 0.0;
+    for (uint triangle = 0; triangle < triangle_count; ++triangle) {
+        const uint i0 = in_indices.values[triangle * 3u + 0u];
+        const uint i1 = in_indices.values[triangle * 3u + 1u];
+        const uint i2 = in_indices.values[triangle * 3u + 2u];
+        const vec3 a = in_positions.values[i0].xyz;
+        const vec3 b = in_positions.values[i1].xyz;
+        const vec3 c = in_positions.values[i2].xyz;
+
+        const float d = point_triangle_distance(centre, a, b, c);
+        if (d < nearest) {
+            nearest = d;
+            nearest_normal = normalize(cross(b - a, c - a));
+        }
+        winding_sum += triangle_solid_angle(centre, a, b, c);
+
+        const vec3 box_min = min(min(a, b), c);
+        const vec3 box_max = max(max(a, b), c);
+        if (aabb_distance(centre, box_min, box_max) <= cell_radius) {
+            nearby_triangles += 1.0;
+        }
+    }
+
+    // Sign: |winding| above the threshold is inside.
+    const bool inside = abs(winding_sum) > kNarrowInsideThreshold;
+    const float signed_distance = inside ? -nearest : nearest;
+
+    // Per-voxel bound: the half-diagonal Lipschitz base, inflated by local
+    // triangle density and saturating at one more cell radius.
+    const float density = clamp(nearby_triangles / kNarrowDenseReference, 0.0, 1.0);
+    float error = cell_radius * (1.0 + density);
+    if (!(error >= cell_radius)) {
+        error = cell_radius;
+    }
+
+    // Normal: the nearest triangle's, else the vector from the volume centre,
+    // else +Y.
+    const vec3 volume_centre = (bounds_min + in_grid.values[1].xyz) * 0.5;
+    vec3 normal = safe_unit(nearest_normal, vec3(0.0));
+    normal = safe_unit(normal, safe_unit(centre - volume_centre, vec3(0.0, 1.0, 0.0)));
+
+    const uint base = index * 2u;
+    if (pc.mode == 0u) {
+        // Dense probe: one pair per voxel, so a reader can inspect every cell.
+        out_voxels.values[base + 0u] = vec4(x, y, z, signed_distance);
+        out_voxels.values[base + 1u] = vec4(error, normal.x, normal.y, normal.z);
+        return;
+    }
+
+    // Compact append: only the band is emitted, through an atomic counter. A
+    // slot at or past the capacity is not written, so the count itself is the
+    // authoritative number of usable entries.
+    if (abs(signed_distance) > in_grid.values[2].w) {
+        return;
+    }
+    const uint slot = atomicAdd(io_counter.values[0], 1u);
+    if (slot >= pc.compact_capacity) {
+        return;
+    }
+    out_compact.values[slot * 2u + 0u] = vec4(x, y, z, signed_distance);
+    out_compact.values[slot * 2u + 1u] = vec4(error, normal.x, normal.y, normal.z);
+}

@@ -1,0 +1,79 @@
+#version 450
+
+// CPU/GPU parity reference for the Strata geometry page vertex decode. One
+// invocation per page vertex; writes position, normal, UV and tangent sign in
+// the same form decode_strata_vertex() produces. Not used by the raster path.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer GeometryBlob {
+    uint blob_words[];
+} blob;
+
+layout(std430, binding = 1) writeonly buffer DecodedVertices {
+    vec4 decoded[]; // position.xyz, normal.xyz, uv.xy, tangent sign in w
+} out_vertices;
+
+layout(push_constant) uniform DecodePush {
+    uvec4 layout_info; // vertex count, vertex byte offset, vertex stride, quantization
+    vec4 bounds_min;
+    vec4 bounds_max;
+    vec4 uv_min;
+    vec4 uv_max;
+} pc;
+
+const uint kQuantizationUnorm16 = 0u;
+
+uint word_at(uint byte_offset) {
+    return blob.blob_words[byte_offset >> 2u];
+}
+
+uint u16_at(uint byte_offset) {
+    return (word_at(byte_offset) >> ((byte_offset & 3u) * 8u)) & 0xFFFFu;
+}
+
+int i16_at(uint byte_offset) {
+    int value = int(u16_at(byte_offset));
+    return value >= 32768 ? value - 65536 : value;
+}
+
+vec3 octahedral_decode(vec2 encoded) {
+    vec3 n = vec3(encoded, 1.0 - abs(encoded.x) - abs(encoded.y));
+    if (n.z < 0.0) {
+        n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return normalize(n);
+}
+
+void main() {
+    const uint vertex = gl_GlobalInvocationID.x;
+    const uint vertex_count = pc.layout_info.x;
+    if (vertex >= vertex_count) {
+        return;
+    }
+    const uint record = pc.layout_info.y + vertex * pc.layout_info.z;
+    vec3 position;
+    vec2 uv;
+    float sign;
+    vec2 oct;
+    if (pc.layout_info.w == kQuantizationUnorm16) {
+        vec3 extent = pc.bounds_max.xyz - pc.bounds_min.xyz;
+        position = pc.bounds_min.xyz + (vec3(u16_at(record + 0u), u16_at(record + 2u), u16_at(record + 4u)) /
+                                        65535.0) * extent;
+        oct = vec2(float(i16_at(record + 6u)), float(i16_at(record + 8u))) / 32767.0;
+        uv = pc.uv_min.xy + (vec2(u16_at(record + 10u), u16_at(record + 12u)) / 65535.0) *
+                                (pc.uv_max.xy - pc.uv_min.xy);
+        sign = u16_at(record + 14u) != 0u ? 1.0 : -1.0;
+    } else {
+        position = vec3(uintBitsToFloat(word_at(record + 0u)), uintBitsToFloat(word_at(record + 4u)),
+                        uintBitsToFloat(word_at(record + 8u)));
+        oct = vec2(float(i16_at(record + 12u)), float(i16_at(record + 14u))) / 32767.0;
+        uv = pc.uv_min.xy + (vec2(u16_at(record + 16u), u16_at(record + 18u)) / 65535.0) *
+                                (pc.uv_max.xy - pc.uv_min.xy);
+        sign = u16_at(record + 20u) != 0u ? 1.0 : -1.0;
+    }
+    out_vertices.decoded[vertex * 4u + 0u] = vec4(position, 0.0);
+    out_vertices.decoded[vertex * 4u + 1u] = vec4(octahedral_decode(oct), 0.0);
+    out_vertices.decoded[vertex * 4u + 2u] = vec4(uv, 0.0, sign);
+    out_vertices.decoded[vertex * 4u + 3u] = vec4(0.0);
+}

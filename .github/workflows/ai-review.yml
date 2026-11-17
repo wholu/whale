@@ -1,0 +1,128 @@
+name: ai-review
+
+# Pull-request only: this loop pushes, and a reviewer job has nothing to review on
+# a push, so runs on `main` would be pure waste.
+on:
+  pull_request:
+
+jobs:
+  ai-review:
+      name: ai-review / whole (advisory)
+      if: >-
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        !contains(github.event.pull_request.labels.*.name, 'no-ai')
+      runs-on: ubuntu-latest
+      continue-on-error: true
+      timeout-minutes: 15
+      permissions:
+        contents: read
+      concurrency:
+        group: ai-review-${{ github.event.pull_request.number }}
+        cancel-in-progress: true
+      env:
+        BOT_NAME: whole
+        BOT_COAUTHOR: "true"
+        MAX_REVIEWS_PER_PR: "3"
+        MAX_FINDINGS: "8"
+        MAX_DIFF_CHARS: "60000"
+        DEBOUNCE_SECONDS: "45"
+        NIM_MODEL: z-ai/glm-5.3-flash
+      steps:
+        - name: Check configuration
+          id: cfg
+          env:
+            NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+            APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+            # Read from secrets, not vars: the App id is configured as an ORG SECRET and
+            # `${{ vars.APP_ID }}` only reads Variables - which is why this gate reported
+            # "not configured" even with all three values set at the org level.
+            APP_ID: ${{ secrets.APP_ID }}
+          run: |
+            if [ -z "$NVIDIA_API_KEY" ] || [ -z "$APP_PRIVATE_KEY" ] || [ -z "$APP_ID" ]; then
+              echo "::notice::AI review is not configured (NVIDIA_API_KEY / APP_PRIVATE_KEY / APP_ID); skipping."
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "enabled=true" >> "$GITHUB_OUTPUT"
+            fi
+
+        - name: Create bot token
+          id: app-token
+          if: steps.cfg.outputs.enabled == 'true'
+          uses: actions/create-github-app-token@v3
+          with:
+            app-id: ${{ secrets.APP_ID }}
+            private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+        - name: Check the per-PR review cap
+          id: cap
+          if: steps.cfg.outputs.enabled == 'true'
+          env:
+            GH_TOKEN: ${{ steps.app-token.outputs.token }}
+            PR: ${{ github.event.pull_request.number }}
+          run: |
+            n=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --paginate \
+                  --jq '[.[] | select((.body // "") | contains("<!-- whole-ai-review -->"))] | length' \
+                | awk '{s+=$1} END {print s+0}')
+            echo "AI reviews already on this PR: $n (cap $MAX_REVIEWS_PER_PR)"
+            if [ "$n" -ge "$MAX_REVIEWS_PER_PR" ]; then
+              echo "::notice::AI review cap reached for this PR; skipping."
+              echo "run=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            fi
+
+        - name: Debounce
+          if: steps.cap.outputs.run == 'true'
+          run: sleep "$DEBOUNCE_SECONDS"
+
+        - name: Check out the trusted review script
+          if: steps.cap.outputs.run == 'true'
+          uses: actions/checkout@v4
+          with:
+            ref: ${{ github.event.pull_request.base.sha }}
+            sparse-checkout: .github/scripts
+            persist-credentials: false
+
+        - name: Review the diff with NVIDIA NIM
+          id: review
+          if: steps.cap.outputs.run == 'true'
+          env:
+            GH_TOKEN: ${{ steps.app-token.outputs.token }}
+            NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+            PR_NUMBER: ${{ github.event.pull_request.number }}
+          run: |
+            if [ ! -f .github/scripts/ai_review.py ]; then
+              echo "::notice::.github/scripts/ai_review.py is missing on the base branch; skipping."
+              exit 0
+            fi
+            python3 .github/scripts/ai_review.py
+
+        - name: Update labels
+          if: steps.review.outputs.posted == 'true'
+          env:
+            GH_TOKEN: ${{ steps.app-token.outputs.token }}
+            PR: ${{ github.event.pull_request.number }}
+            RISK: ${{ steps.review.outputs.risk }}
+          run: |
+            gh label create "ai-reviewed" --repo "$GITHUB_REPOSITORY" --force
+            gh label create "risk:$RISK" --repo "$GITHUB_REPOSITORY" --force
+            gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --remove-label "risk:low,risk:medium,risk:high" || true
+            gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --add-label "ai-reviewed,risk:$RISK"
+
+        - name: Add the bot as co-author (PR body trailer)
+          if: steps.review.outputs.posted == 'true' && env.BOT_COAUTHOR == 'true'
+          env:
+            GH_TOKEN: ${{ steps.app-token.outputs.token }}
+            PR: ${{ github.event.pull_request.number }}
+          run: |
+            BOT_ID=$(gh api "/users/${BOT_NAME}[bot]" --jq .id)
+            TRAILER="Co-authored-by: ${BOT_NAME}[bot] <${BOT_ID}+${BOT_NAME}[bot]@users.noreply.github.com>"
+            BODY=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+            if printf '%s' "$BODY" | grep -qF "$TRAILER"; then
+              echo "Trailer already present."
+            else
+              printf '%s\n\n%s\n' "$BODY" "$TRAILER" > newbody.md
+              gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --body-file newbody.md
+            fi

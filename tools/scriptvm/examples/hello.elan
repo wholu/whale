@@ -1,0 +1,27 @@
+// Elan demo: loops, functions, strings and registered host calls.
+fn sum_to(n: i32) -> i32 {
+    let total: i32 = 0;
+    let i: i32 = 1;
+    while (i <= n) {
+        total = total + i;
+        i = i + 1;
+    }
+    return total;
+}
+
+fn classify(n: i32) -> string {
+    if (n < 0) {
+        return "negative";
+    }
+    if (n == 0) {
+        return "zero";
+    }
+    return "positive";
+}
+
+fn main() -> i32 {
+    host_log("elan: loop, call a host function, return a value");
+    let total: i32 = sum_to(10);
+    host_log(classify(total - 100));
+    return host_add(total, 5);
+}

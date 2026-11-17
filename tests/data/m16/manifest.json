@@ -1,0 +1,12 @@
+{
+  "package": "m16-test",
+  "platform": "windows",
+  "profile": "test",
+  "assets": [
+    {
+      "name": "cube",
+      "type": "mesh",
+      "source": "cube.gltf"
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "format": "whale.contentgen.brief",
+  "version": 1,
+  "name": "courtyard",
+  "theme": "walled-courtyard",
+  "seed": 20261103,
+  "dimensions": {
+    "world_size_m": 96.0,
+    "cell_size_m": 32.0
+  },
+  "palette": [
+    "#8c7a5e",
+    "#6b4a2f",
+    "#3e5b2a",
+    "#8a8f94"
+  ],
+  "material_classes": [
+    "stone",
+    "wood",
+    "foliage",
+    "metal"
+  ],
+  "prop_counts": {
+    "crate": 8,
+    "barrel": 6,
+    "pillar": 4,
+    "roof": 3,
+    "bush": 7
+  },
+  "texture_size": 64,
+  "budgets": {
+    "max_triangles": 1024,
+    "max_vertices": 2048,
+    "max_texture_dimension": 256,
+    "max_texture_bytes": 262144,
+    "max_assets": 4096
+  }
+}

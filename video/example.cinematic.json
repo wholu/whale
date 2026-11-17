@@ -1,0 +1,19 @@
+{
+  "name": "Example Cinematic",
+  "fps": 60,
+  "duration_seconds": 2.0,
+  "camera": {
+    "name": "ShotCamera",
+    "keys": [
+      { "tick": 0, "position": [0.0, 1.6, 5.0], "yaw": 0.0, "pitch": 0.0 },
+      { "tick": 24000, "position": [2.0, 1.6, 4.0], "yaw": 15.0, "pitch": -5.0 },
+      { "tick": 48000, "position": [0.0, 2.4, 2.0], "yaw": 0.0, "pitch": -12.0 }
+    ]
+  },
+  "visibility": [
+    { "tick": 6000, "entity": "Hero", "visible": false }
+  ],
+  "audio": [
+    { "tick": 0, "duration_seconds": 2.0, "asset": "cue.wav", "volume": 0.8, "pitch": 1.0 }
+  ]
+}

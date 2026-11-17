@@ -1,0 +1,57 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// CPU/GPU parity probe for shaders/glsl/include/mesh_sdf.glsl. Each case is
+// one world-space position + velocity and the emitter parameters. Four vec4s
+// are written back: (sample, 0, 0, 0), (gradient, 0), (pushed position, 1),
+// (pushed velocity, 0). The test compares them with MeshSdf.cpp.
+
+#include "mesh_sdf.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) writeonly buffer Results {
+    vec4 values[];
+} out_results;
+
+layout(set = 0, binding = 1, std430) readonly buffer Positions {
+    vec4 values[];
+} in_positions;
+
+layout(set = 0, binding = 2, std430) readonly buffer Velocities {
+    vec4 values[];
+} in_velocities;
+
+layout(set = 0, binding = 3, std430) readonly buffer Params {
+    vec4 values[];
+} in_params;
+
+layout(push_constant) uniform Push {
+    uint case_count;
+} pc;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.case_count) {
+        return;
+    }
+    vec3 position = in_positions.values[index].xyz;
+    vec3 velocity = in_velocities.values[index].xyz;
+    vec4 params = in_params.values[index];
+    uint volume = uint(params.x);
+    float restitution = params.y;
+    float friction = params.z;
+
+    float distance = whale_mesh_sdf_sample(volume, position);
+    vec3 gradient = whale_mesh_sdf_gradient(volume, position);
+    vec3 pushed_position = position;
+    vec3 pushed_velocity = velocity;
+    bool hit = whale_mesh_sdf_push(volume, mat4(1.0), pushed_position, pushed_velocity,
+                                 restitution, friction);
+
+    uint base = index * 4u;
+    out_results.values[base + 0u] = vec4(distance, 0.0, 0.0, 0.0);
+    out_results.values[base + 1u] = vec4(gradient, 0.0);
+    out_results.values[base + 2u] = vec4(pushed_position, 1.0);
+    out_results.values[base + 3u] = vec4(pushed_velocity, hit ? 1.0 : 0.0);
+}

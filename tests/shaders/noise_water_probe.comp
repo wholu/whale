@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// GPU parity probe for shaders/glsl/include/noise.glsl and water.glsl, compared
+// against the double-precision mirrors in tests/unit/renderer/noise_water_mirror.h
+// by tests/unit/renderer/test_noise_water_gpu.cpp. One case per invocation index:
+// the case position comes from set 0, the packed wave buffer (two vec4 words per
+// wave, docs/water-waves.md) from set 1, and the probe writes four vec4s per case:
+//   A: gradient3, value3, simplex3, fbm
+//   B: ridged, billow, wind gust, gradient3(warp(p))
+//   C: water full fold -> (normal.y, wpo.x, wpo.y, crest)
+//   D: water band folds -> (low wpo.y, middle wpo.y, high wpo.y, attenuation)
+// The time, gravity, depth and mask constants are fixed so the mirror evaluates the
+// identical statement sequence.
+
+#define WATER_SET 1
+#include "noise.glsl"
+#include "water.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) writeonly buffer Results {
+    vec4 values[];
+} out_results;
+
+layout(set = 0, binding = 1, std430) readonly buffer Cases {
+    vec4 values[]; // xyz = position, w = noise seed
+} in_cases;
+
+layout(push_constant) uniform ProbePush {
+    uint case_count;
+} push;
+
+const float kProbeTime = 1.37;
+const float kProbeDepth = 4.0;
+const float kProbeMaskDepth = 3.0;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= push.case_count) {
+        return;
+    }
+
+    const vec3 position = in_cases.values[gid].xyz;
+    const float seed = in_cases.values[gid].w;
+
+    const float gradient = noise_gradient3(position, seed);
+    const float value = noise_value3(position, seed);
+    const float simplex = noise_simplex3(position, seed);
+    const float fbm = noise_fbm(position, seed, 4, 0.5, 2.0);
+    const float ridged = noise_ridged(position, seed, 3, 0.5, 2.0);
+    const float billow = noise_billow(position, seed, 3, 0.5, 2.0);
+    const float gust = noise_wind_gust(position.xz, kProbeTime, vec2(1.0, 0.35), 2.0, 0.35, seed);
+    const float warped = noise_gradient3(noise_warp(position, seed, 0.8, 3), seed);
+
+    out_results.values[gid * 4u + 0u] = vec4(gradient, value, simplex, fbm);
+    out_results.values[gid * 4u + 1u] = vec4(ridged, billow, gust, warped);
+
+    const WaterWaveSample field =
+        water_gerstner_waves(0, 8, -1, position.xz, kProbeTime, kProbeDepth, kProbeMaskDepth, 9.81);
+    const WaterWaveSample low =
+        water_gerstner_waves(0, 8, 0, position.xz, kProbeTime, kProbeDepth, kProbeMaskDepth, 9.81);
+    const WaterWaveSample middle =
+        water_gerstner_waves(0, 8, 1, position.xz, kProbeTime, kProbeDepth, kProbeMaskDepth, 9.81);
+    const WaterWaveSample high =
+        water_gerstner_waves(0, 8, 2, position.xz, kProbeTime, kProbeDepth, kProbeMaskDepth, 9.81);
+    const vec3 normal = water_reconstruct_normal(field);
+    const float attenuation = water_depth_attenuation(kProbeDepth, kProbeMaskDepth, 8.0);
+
+    out_results.values[gid * 4u + 2u] = vec4(normal.y, field.wpo.x, field.wpo.y, field.crest);
+    out_results.values[gid * 4u + 3u] =
+        vec4(low.wpo.y, middle.wpo.y, high.wpo.y, attenuation);
+}

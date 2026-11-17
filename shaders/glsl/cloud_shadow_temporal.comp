@@ -1,0 +1,176 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Volumetric cloud shadow temporal filter, one invocation per full-resolution texel.
+//
+// * the current frame's world position is rebuilt from the light clip UV and the neutral plane,
+// * that world position is projected into the previous frame's light clip to get history UVs,
+// * the history is sampled bilinearly and blended by the new-frame weight,
+// * the front depth channel is never filtered, because depth precision makes a blended depth
+// fail to converge (VolumetricCloud.usf:2209).
+//
+// The host sets `valid_history` = 0 on the first frame and after a light-rotation cut, matching
+// the reference's `PreviousDataIsValid`; in that case the shader writes the current trace unchanged.
+//
+// the reference's default `TemporalFiltering.NewFrameWeight` is 1.0 (VolumetricCloudRendering.cpp:215-218),
+// which makes the blend an identity, so the pass is a no-op unless the weight is lowered; the
+// host mirrors that by keeping the pass optional.
+//
+
+// MainShadowTemporalProcessCS;):
+// * `params.w` enables the v2 branch; 0 runs the original v1 statements verbatim,
+// * a rotation cut invalidates history when dot(prev_dir, curr_dir) < validity.y; non-finite
+// directions are always a cut,
+// * `validity.x` is the anchor-moved flag (squared look-at distance > validity.z), kept separate
+// from the rotation cut so a small rotation stays temporally smoothed,
+// * when the anchor moved, the previous depth is rebased into the current orthographic volume
+// before the blend; the km<->m round trip is Whale's version of the reference's km<->cm round trip,
+// * `validity.w` is the new-data gate. Whale traces full-res, so the host always sets it to 1:
+// the rebased depth is computed for parity but the written depth is the current trace. The
+// CPU oracle models gate == 0 (pure reprojected history) so that path is testable.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform TemporalUniforms {
+    mat4 current_clip_to_world;      // this frame's inverse light view-projection
+    mat4 previous_world_to_clip;     // last frame's light view-projection
+    vec4 params;                     // x resolution, y new-frame weight, z valid history, w v2 enable
+    vec4 prev_light_position;        // xyz previous light position (metres)
+    vec4 prev_light_direction;       // xyz previous light travel direction
+    vec4 curr_light_position;        // xyz current light position (metres)
+    vec4 curr_light_direction;       // xyz current light travel direction
+ // x anchor moved, y rotation-cut cos, z anchor epsilon (metres^2), w has new data
+    vec4 validity;
+} temporal;
+
+layout(set = 0, binding = 1) uniform sampler2D current_map;
+layout(set = 0, binding = 2) uniform sampler2D previous_map;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D output_map;
+
+bool finite_direction(vec3 value) {
+ // Avoid isnan/isinf: NaN and +/-inf both fail an abs <= bound test.
+    return abs(value.x) <= 1.0e30 && abs(value.y) <= 1.0e30 && abs(value.z) <= 1.0e30;
+}
+
+bool rotation_cut(vec3 previous_direction, vec3 current_direction, float threshold) {
+    if (!finite_direction(previous_direction) || !finite_direction(current_direction)) {
+        return true;
+    }
+    return dot(previous_direction, current_direction) < threshold;
+}
+
+float rebase_depth_km(float previous_depth_km, vec3 previous_position, vec3 previous_direction,
+                      vec3 current_position, vec3 current_direction) {
+ // Whale stores front depth in km and world positions in metres -> 1000 round trip
+ // (the reference uses cm -> 100000). Project the previous point onto the current light direction.
+    vec3 world_m = previous_position + previous_direction * (previous_depth_km * 1000.0);
+    return dot(world_m - current_position, current_direction) / 1000.0;
+}
+
+void main() {
+    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    const int resolution = int(temporal.params.x + 0.5);
+    if (texel.x >= resolution || texel.y >= resolution) {
+        return;
+    }
+
+ // The trace is already the right resolution, so the sample is the exact texel: the reference's
+ // `CloudTextureTracingPixelScaleOffset` path maps half-resolution trace texels into a
+ // full-resolution output, which this project does not need at full trace resolution.
+    const vec3 current = texelFetch(current_map, texel, 0).rgb;
+    const bool valid = temporal.params.z > 0.5;
+    if (temporal.params.w < 0.5) {
+ // ---------------- v1 path: original statements, unchanged. ----------------
+        if (!valid) {
+ // VolumetricCloud.usf:2182: FilteredData starts as the current trace.
+            imageStore(output_map, texel, vec4(current, 0.0));
+            return;
+        }
+
+ // VolumetricCloud.usf:2187-2192. The neutral depth is the near plane; this project uses
+ // standard Z depth, so the near plane is z = 0 (the reference's reversed-Z form is 1.0).
+        const vec2 uv = (vec2(texel) + 0.5) / float(resolution);
+        const vec4 clip_position = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+        const vec4 world_h = temporal.current_clip_to_world * clip_position;
+        if (abs(world_h.w) <= 1.0e-8) {
+            imageStore(output_map, texel, vec4(current, 0.0));
+            return;
+        }
+        const vec3 world_position = world_h.xyz / world_h.w;
+
+        const vec4 previous_clip = temporal.previous_world_to_clip * vec4(world_position, 1.0);
+        if (abs(previous_clip.w) <= 1.0e-8) {
+            imageStore(output_map, texel, vec4(current, 0.0));
+            return;
+        }
+        const vec2 previous_ndc = previous_clip.xy / previous_clip.w;
+        if (abs(previous_ndc.x) > 1.0 || abs(previous_ndc.y) > 1.0) {
+ // Outside the previous frame's light-space extent: there is no history for this texel.
+            imageStore(output_map, texel, vec4(current, 0.0));
+            return;
+        }
+
+        const vec2 previous_uv = vec2(0.5 + 0.5 * previous_ndc.x, 0.5 - 0.5 * previous_ndc.y);
+        const vec3 previous = texture(previous_map, previous_uv).rgb;
+
+ // VolumetricCloud.usf:2208-2209: the extinction channels blend, the depth does not.
+        const float weight = clamp(temporal.params.y, 0.0, 1.0);
+        const vec3 blended = previous + weight * (current - previous);
+        const vec3 result = vec3(current.x, max(0.0, blended.y), max(0.0, blended.z));
+        imageStore(output_map, texel, vec4(result, 0.0));
+        return;
+    }
+
+ // ---------------- v2 opt-in path ----------------
+ // The host already AND-ed the RT-history flag with the rotation cut; recompute it here so the
+ // shader and CPU oracle use the same formula even if a caller supplies a different threshold.
+    const bool cut = rotation_cut(temporal.prev_light_direction.xyz,
+                                  temporal.curr_light_direction.xyz, temporal.validity.y);
+    if (!valid || cut) {
+ // Invalid history: black dummy + identity matrices on the host side, modeled here by
+ // writing the current trace unchanged.
+        imageStore(output_map, texel, vec4(current, 0.0));
+        return;
+    }
+
+    const vec2 uv = (vec2(texel) + 0.5) / float(resolution);
+    const vec4 clip_position = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    const vec4 world_h = temporal.current_clip_to_world * clip_position;
+    if (abs(world_h.w) <= 1.0e-8) {
+        imageStore(output_map, texel, vec4(current, 0.0));
+        return;
+    }
+    const vec3 world_position = world_h.xyz / world_h.w;
+    const vec4 previous_clip = temporal.previous_world_to_clip * vec4(world_position, 1.0);
+    if (abs(previous_clip.w) <= 1.0e-8) {
+        imageStore(output_map, texel, vec4(current, 0.0));
+        return;
+    }
+    const vec2 previous_ndc = previous_clip.xy / previous_clip.w;
+    if (abs(previous_ndc.x) > 1.0 || abs(previous_ndc.y) > 1.0) {
+        imageStore(output_map, texel, vec4(current, 0.0));
+        return;
+    }
+    const vec2 previous_uv = vec2(0.5 + 0.5 * previous_ndc.x, 0.5 - 0.5 * previous_ndc.y);
+    const vec3 previous = texture(previous_map, previous_uv).rgb;
+
+ // Anchor depth rebase runs BEFORE the temporal blend, only when the anchor moved.
+    const float rebased_depth =
+        temporal.validity.x > 0.5
+            ? rebase_depth_km(previous.x, temporal.prev_light_position.xyz,
+                              temporal.prev_light_direction.xyz, temporal.curr_light_position.xyz,
+                              temporal.curr_light_direction.xyz)
+            : previous.x;
+
+    const float weight = clamp(temporal.params.y, 0.0, 1.0);
+    if (temporal.validity.w < 0.5) {
+ // No new trace data (modeled in the CPU oracle; Whale's full-res trace never takes this
+ // branch): pure reprojected history with the rebased depth.
+        imageStore(output_map, texel,
+                   vec4(rebased_depth, max(0.0, previous.y), max(0.0, previous.z), 0.0));
+        return;
+    }
+ // Depth is never filtered: it always comes from the current trace, even after a rebase.
+    const vec3 blended = previous + weight * (current - previous);
+    const vec3 result = vec3(current.x, max(0.0, blended.y), max(0.0, blended.z));
+    imageStore(output_map, texel, vec4(result, 0.0));
+}

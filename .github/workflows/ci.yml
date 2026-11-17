@@ -1,0 +1,1153 @@
+name: CI
+
+"on":
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1"
+
+jobs:
+  # Headless configuration: core, animation, input, physics, scene, audio,
+  # editor core (reflection/undo), and optionally the .NET scripting host.
+  # Every OS runs this, including the ARM64 preview runners.
+  core:
+    name: core / ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.preview }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            preset: windows-x64
+            scripting: "ON"
+            ccache: true
+            preview: false
+            rust_safety: "OFF"
+          # The Rust safety bridge (Corrosion staticlib) is exercised on Linux so
+          # the whale_fuzz rust-safety targets and the whale_safety FFI tests run
+          # outside Windows too. macOS stays OFF: the macos-universal preset
+          # builds arm64+x86_64 and a single-architecture Rust staticlib cannot
+          # serve a universal binary (engine/safety/CMakeLists.txt rejects that
+          # combination outright).
+          - name: linux-x64
+            os: ubuntu-latest
+            preset: linux-x64
+            scripting: "ON"
+            ccache: true
+            preview: false
+            rust_safety: "ON"
+          - name: macos-arm64
+            os: macos-14
+            preset: macos-universal
+            scripting: "ON"
+            ccache: true
+            preview: false
+            rust_safety: "OFF"
+          - name: windows-arm64
+            os: windows-11-arm
+            preset: windows-arm64
+            scripting: "OFF"
+            ccache: false
+            preview: true
+            rust_safety: "OFF"
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            preset: linux-arm64
+            scripting: "OFF"
+            ccache: false
+            preview: true
+            rust_safety: "ON"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin LLVM (Windows)
+        # MSVC STL 14.52 on the windows runner refuses the image's bundled LLVM 20
+        # ("STL1000: Unexpected compiler version, expected Clang 22 or newer"), and the
+        # presets resolve a bare `clang++` from PATH, so the pinned toolchain wins.
+        # KyleMayes/install-llvm-action publishes no win32 target, so the official
+        # LLVM 22.1.0 Windows archive is fetched directly instead.
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "llvmorg-22.1.0"
+          $asset = "clang+llvm-22.1.0-x86_64-pc-windows-msvc.tar.xz"
+          $root = Join-Path $env:RUNNER_TEMP "llvm-22"
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $url = "https://github.com/llvm/llvm-project/releases/download/$tag/$asset"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          tar -xf $archive -C $root
+          $bin = Get-ChildItem -Path $root -Recurse -Filter "clang++.exe" |
+            Where-Object { $_.FullName -match "\\bin\\" } | Select-Object -First 1
+          if (-not $bin) { throw "LLVM 22.1.0 clang++.exe not found under $root" }
+          (Split-Path $bin.FullName -Parent) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & clang++ --version
+
+
+
+      # miniaudio compiles its ALSA backend even when the graphics stack is off.
+      - name: Install Linux audio headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
+
+      # The Rust safety bridge (WHALE_BUILD_RUST_SAFETY=ON) imports the staticlib
+      # through Corrosion, so every matrix entry with the bridge needs the same
+      # pinned toolchain the rust-tools job uses.
+      - name: Set up pinned Rust toolchain for the safety bridge
+        if: matrix.rust_safety == 'ON'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+
+      # The audit-cook step below drives the real cooker, pak, and auditor on
+      # one runner. Pin the same toolchain the rust-tools job uses.
+      - name: Set up pinned Rust toolchain for the audit cook
+        if: matrix.preset == 'linux-x64'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+
+      - name: Set up .NET 10
+        if: matrix.scripting == 'ON'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Cache NuGet packages
+        if: matrix.scripting == 'ON'
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('tests/scripting/**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Enable ccache
+        id: ccache
+        if: matrix.ccache
+        continue-on-error: true
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ matrix.name }}-core
+          max-size: 500M
+
+      - name: Prepare cache directories
+        shell: bash
+        run: |
+          mkdir -p ~/.nuget/packages
+          mkdir -p "build/${{ matrix.preset }}/_deps"
+
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/${{ matrix.preset }}/_deps
+          key: fetch-${{ runner.os }}-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'engine/CMakeLists.txt', 'engine/**/CMakeLists.txt', 'tests/CMakeLists.txt') }}
+          restore-keys: |
+            fetch-${{ runner.os }}-${{ matrix.preset }}-
+
+      - name: Configure
+        shell: bash
+        run: |
+          launcher=()
+          if [ "${{ steps.ccache.outcome }}" = "success" ] && command -v ccache >/dev/null 2>&1; then
+            launcher=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+          fi
+          cmake --preset "${{ matrix.preset }}" \
+            -DWHALE_BUILD_GRAPHICS=OFF \
+            -DWHALE_BUILD_SAMPLES=OFF \
+            -DWHALE_BUILD_SCRIPTING="${{ matrix.scripting }}" \
+            -DWHALE_BUILD_RUST_SAFETY="${{ matrix.rust_safety }}" \
+            "${launcher[@]}"
+
+      - name: Build
+        shell: bash
+        # CI always builds the full suite. The local build-speed lane
+        # (-DWHALE_TEST_SUBSET=...) is intentionally not
+        # wired here so reported coverage stays complete.
+        run: cmake --build --preset "${{ matrix.preset }}" --fresh --parallel
+
+      - name: Test
+        shell: bash
+        # No retries. Wall-clock budgets are behind WHALE_PERF_TESTS (off in this
+        # job), so a failure is a code failure; a retry would only hide it.
+        # Detect a suspected load flake with scripts/test-repeat.ps1 locally.
+        run: ctest --preset "${{ matrix.preset }}" --output-on-failure
+
+      # The auditor is only useful if it accepts what the cooker actually
+      # emits. Cook the default test project, pack it, and audit every product
+      # the tools just produced.
+      - name: Audit a default cook
+        if: matrix.preset == 'linux-x64'
+        shell: bash
+        run: |
+          bin="build/${{ matrix.preset }}/bin"
+          "$bin/whale_cook" --manifest tests/data/m16/manifest.json --out build/audit-cook
+          "$bin/whale_pak" pack --input build/audit-cook \
+            --output build/audit-cook.whalepak \
+            --manifest build/audit-cook/manifest.whalebin --compress
+          "$bin/whale_asset_audit" \
+            build/audit-cook/manifest.whalebin \
+            build/audit-cook/meshes/*.kmesh \
+            build/audit-cook.whalepak
+
+  # Rust workspace checks, including parser tests and generated C ABI headers.
+  rust-tools:
+    name: rust-tools / fmt-clippy-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          components: rustfmt, clippy
+
+      - name: Install pinned cbindgen
+        run: cargo install cbindgen --version 0.29.4 --locked
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Verify C ABI header
+        run: cbindgen --verify --config engine/safety/cbindgen.toml --crate whale-safety --output engine/safety/include/whale_safety_abi.h
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --all-targets --locked
+
+      - name: Release build
+        run: cargo build --workspace --release --locked
+
+  rust-ffi:
+    name: rust-ffi / ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            preset: windows-x64
+            mac_arch: ""
+            rust_target: ""
+          - name: linux-x64
+            os: ubuntu-latest
+            preset: linux-x64
+            mac_arch: ""
+            rust_target: ""
+          - name: macos-arm64
+            os: macos-14
+            preset: macos-universal
+            mac_arch: arm64
+            rust_target: aarch64-apple-darwin
+          - name: macos-x86_64
+            os: macos-14
+            preset: macos-universal
+            mac_arch: x86_64
+            rust_target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin LLVM (Windows)
+        # MSVC STL 14.52 on the windows runner refuses the image's bundled LLVM 20
+        # ("STL1000: Unexpected compiler version, expected Clang 22 or newer"), and the
+        # presets resolve a bare `clang++` from PATH, so the pinned toolchain wins.
+        # KyleMayes/install-llvm-action publishes no win32 target, so the official
+        # LLVM 22.1.0 Windows archive is fetched directly instead.
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "llvmorg-22.1.0"
+          $asset = "clang+llvm-22.1.0-x86_64-pc-windows-msvc.tar.xz"
+          $root = Join-Path $env:RUNNER_TEMP "llvm-22"
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $url = "https://github.com/llvm/llvm-project/releases/download/$tag/$asset"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          tar -xf $archive -C $root
+          $bin = Get-ChildItem -Path $root -Recurse -Filter "clang++.exe" |
+            Where-Object { $_.FullName -match "\\bin\\" } | Select-Object -First 1
+          if (-not $bin) { throw "LLVM 22.1.0 clang++.exe not found under $root" }
+          (Split-Path $bin.FullName -Parent) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & clang++ --version
+
+
+
+      - name: Set up pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install Linux audio headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
+
+      - name: Configure with the Rust safety bridge
+        shell: bash
+        run: |
+          extra_args=()
+          if [ -n "${{ matrix.mac_arch }}" ]; then
+            extra_args+=("-DCMAKE_OSX_ARCHITECTURES=${{ matrix.mac_arch }}")
+          fi
+          cmake --preset "${{ matrix.preset }}" \
+            -DWHALE_BUILD_GRAPHICS=OFF \
+            -DWHALE_BUILD_SAMPLES=OFF \
+            -DWHALE_BUILD_SCRIPTING=OFF \
+            -DWHALE_BUILD_RUST_TOOLS=OFF \
+            -DWHALE_BUILD_RUST_SAFETY=ON \
+            "${extra_args[@]}"
+
+      - name: Build
+        run: cmake --build --preset "${{ matrix.preset }}" --target whale_safety_rust_smoke --parallel 4
+
+      - name: Test
+        run: ctest --test-dir "build/${{ matrix.preset }}" -R "^whale_safety_rust_ffi$" --output-on-failure
+
+  # Opt-in AddressSanitizer + UndefinedBehaviorSanitizer build. Kept out of the
+  # default developer matrix because it is slower and needs a clang runtime.
+  sanitizers:
+    name: asan+ubsan / linux-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build libasound2-dev
+
+      - name: Configure
+        run: cmake --preset linux-asan
+
+      - name: Build
+        run: cmake --build --preset linux-asan --parallel 4
+
+      - name: Test under ASan+UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --preset linux-asan --output-on-failure
+
+  # Best-effort ThreadSanitizer run. TSan needs a matching clang runtime and is
+  # expected to report races in third-party code, so it is non-blocking: the
+  # result is triaged, not a merge gate. The probe keeps the job green when the
+  # runtime is missing instead of failing for infrastructure reasons.
+  tsan:
+    name: tsan / linux-x64 (best effort)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build libasound2-dev
+
+      - name: Probe the TSan runtime
+        id: probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'int main(){return 0;}\n' > /tmp/tsan_probe.cpp
+          if clang++ -fsanitize=thread /tmp/tsan_probe.cpp -o /tmp/tsan_probe 2>/tmp/tsan_probe.log \
+              && /tmp/tsan_probe; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            cat /tmp/tsan_probe.log
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::ThreadSanitizer runtime unavailable; the TSan job is skipped."
+          fi
+
+      - name: Configure
+        if: steps.probe.outputs.available == 'true'
+        run: cmake --preset linux-tsan
+
+      - name: Build
+        if: steps.probe.outputs.available == 'true'
+        run: cmake --build --preset linux-tsan --parallel 4
+
+      - name: Test under TSan
+        if: steps.probe.outputs.available == 'true'
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: ctest --preset linux-tsan --output-on-failure
+
+  # Windows ASan. clang++ supports the ASan runtime on the MSVC ABI; UBSan has
+  # no supported Windows runtime, so this job is ASan-only. The probe skips the
+  # job when the runtime cannot link/run instead of failing on infrastructure.
+  asan-windows:
+    name: asan / windows-x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin LLVM (Windows)
+        # MSVC STL 14.52 on the windows runner refuses the image's bundled LLVM 20
+        # ("STL1000: Unexpected compiler version, expected Clang 22 or newer"), and the
+        # presets resolve a bare `clang++` from PATH, so the pinned toolchain wins.
+        # KyleMayes/install-llvm-action publishes no win32 target, so the official
+        # LLVM 22.1.0 Windows archive is fetched directly instead.
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "llvmorg-22.1.0"
+          $asset = "clang+llvm-22.1.0-x86_64-pc-windows-msvc.tar.xz"
+          $root = Join-Path $env:RUNNER_TEMP "llvm-22"
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $url = "https://github.com/llvm/llvm-project/releases/download/$tag/$asset"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          tar -xf $archive -C $root
+          $bin = Get-ChildItem -Path $root -Recurse -Filter "clang++.exe" |
+            Where-Object { $_.FullName -match "\\bin\\" } | Select-Object -First 1
+          if (-not $bin) { throw "LLVM 22.1.0 clang++.exe not found under $root" }
+          (Split-Path $bin.FullName -Parent) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & clang++ --version
+
+
+
+      - name: Probe the ASan runtime
+        id: probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $clang = (Get-Command clang++ -ErrorAction SilentlyContinue).Source
+          if (-not $clang) {
+            "available=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "::warning::clang++ is not installed; Windows ASan is skipped."
+            exit 0
+          }
+          $probe = Join-Path $env:RUNNER_TEMP "asan_probe.cpp"
+          $exe = Join-Path $env:RUNNER_TEMP "asan_probe.exe"
+          Set-Content -Path $probe -Value 'int main(){int* p = new int[4]; delete[] p; return 0;}'
+          & $clang -fsanitize=address -g $probe -o $exe 2>&1 | Out-Host
+          if ($LASTEXITCODE -eq 0 -and (Test-Path $exe)) {
+            & $exe
+            if ($LASTEXITCODE -eq 0) {
+              "available=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+              Write-Host "ASan runtime probe passed."
+              exit 0
+            }
+          }
+          "available=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "::warning::Windows ASan runtime is unavailable; the job is skipped."
+          # An explicit success: the unavailable path used to fall off the end, and pwsh
+          # then returned the failing $LASTEXITCODE of the probe compile - so a job the
+          # probe had just decided to skip still reported failure.
+          exit 0
+
+      - name: Configure
+        if: steps.probe.outputs.available == 'true'
+        shell: bash
+        run: cmake --preset windows-asan
+
+      - name: Build
+        if: steps.probe.outputs.available == 'true'
+        shell: bash
+        run: cmake --build --preset windows-asan --parallel 4
+
+      - name: Test under ASan
+        if: steps.probe.outputs.available == 'true'
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+        run: ctest --preset windows-asan --output-on-failure
+
+  # The dev MCP server must stay usable on a machine with no GPU. Run its
+  # stdlib-only protocol smoke test with a deliberately broken Vulkan ICD and
+  # no display: a pass proves the automation surface does not initialize a
+  # window, device or editor.
+  mcp-headless:
+    name: mcp / headless (no GPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dev MCP server selftest
+        env:
+          VK_ICD_FILENAMES: /nonexistent/vk_icd.json
+          DISPLAY: ""
+        run: python3 tools/mcp/selftest.py
+
+  # The `headless` preset is the lane a machine without a Vulkan device uses,
+  # and it is the only one that compiles with graphics *and* scripting off. Both
+  # switches used to break it in ways nothing else caught: helpers used only by
+  # the scripting path became unused (and `-Werror` rejects unused functions) and
+  # an editor-core unit included a renderer header that headless never adds to the
+  # include path. Build and test it here so it cannot regress again. No Vulkan SDK
+  # and no .NET SDK are needed, so the job is cheap.
+  headless-preset:
+    name: headless preset / ubuntu-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build
+
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/headless/_deps
+          key: fetch-${{ runner.os }}-headless-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'engine/CMakeLists.txt', 'engine/**/CMakeLists.txt', 'tests/CMakeLists.txt') }}
+          restore-keys: |
+            fetch-${{ runner.os }}-headless-
+
+      - name: Configure
+        run: cmake --preset headless
+
+      - name: Build
+        run: cmake --build --preset headless --parallel
+
+      - name: Test
+        run: ctest --preset headless --output-on-failure
+
+  # Full graphics stack on Linux with Mesa lavapipe (software Vulkan), plus a
+  # real render smoke test under Xvfb. Scripting stays off here so the job does
+  # not need a .NET SDK.
+  graphics-linux:
+    name: graphics / linux-x64 (lavapipe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan, SDL, shader, and Xvfb dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang cmake ninja-build ccache \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb \
+            glslang-tools \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxinerama-dev libxss-dev libxtst-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols \
+            libegl1-mesa-dev libgles2-mesa-dev
+
+      - name: Enable ccache
+        id: ccache
+        continue-on-error: true
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-x64-graphics
+          max-size: 500M
+
+      - name: Prepare cache directories
+        shell: bash
+        run: mkdir -p build/linux-x64/_deps
+
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/linux-x64/_deps
+          key: fetch-${{ runner.os }}-linux-x64-graphics-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'engine/CMakeLists.txt', 'engine/**/CMakeLists.txt', 'samples/CMakeLists.txt', 'tests/CMakeLists.txt') }}
+          restore-keys: |
+            fetch-${{ runner.os }}-linux-x64-graphics-
+
+      - name: Configure
+        shell: bash
+        run: |
+          launcher=()
+          if [ "${{ steps.ccache.outcome }}" = "success" ] && command -v ccache >/dev/null 2>&1; then
+            launcher=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+          fi
+          cmake --preset linux-x64 -DWHALE_BUILD_SCRIPTING=OFF "${launcher[@]}"
+
+      - name: Build
+        shell: bash
+        run: cmake --build --preset linux-x64 --parallel
+
+      - name: Select the software Vulkan ICD
+        shell: bash
+        run: |
+          set -euo pipefail
+          vulkaninfo --summary | tee vulkaninfo.txt
+          icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name '*lvp*.json' | head -n1)"
+          if [ -z "$icd" ]; then
+            echo "::error::Mesa lavapipe ICD not found; software Vulkan is unavailable."
+            exit 1
+          fi
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+          echo "Using $icd"
+
+      - name: Test with a Vulkan device
+        shell: bash
+        env:
+          WHALE_REQUIRE_GPU: "1"
+        run: xvfb-run -a ctest --preset linux-x64 --output-on-failure
+
+      - name: Render samples with validation on lavapipe
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run -a ./build/linux-x64/bin/whale_clear --frames 10
+          xvfb-run -a ./build/linux-x64/bin/whale_framegraph --frames 10
+          xvfb-run -a ./build/linux-x64/bin/whale_framegraph --frames 10 --no-dynamic
+
+  # Full Windows graphics build. The GitHub Windows image usually has no Vulkan
+  # ICD, so this job builds and runs the CPU-side tests; the render smoke test
+  # only runs when vulkaninfo reports a device. If neither a preinstalled SDK
+  # nor winget can provide one, the graphics steps are skipped with a warning.
+  graphics-windows:
+    name: graphics / windows-x64 (Vulkan SDK)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pin LLVM (Windows)
+        # MSVC STL 14.52 on the windows runner refuses the image's bundled LLVM 20
+        # ("STL1000: Unexpected compiler version, expected Clang 22 or newer"), and the
+        # presets resolve a bare `clang++` from PATH, so the pinned toolchain wins.
+        # KyleMayes/install-llvm-action publishes no win32 target, so the official
+        # LLVM 22.1.0 Windows archive is fetched directly instead.
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "llvmorg-22.1.0"
+          $asset = "clang+llvm-22.1.0-x86_64-pc-windows-msvc.tar.xz"
+          $root = Join-Path $env:RUNNER_TEMP "llvm-22"
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $url = "https://github.com/llvm/llvm-project/releases/download/$tag/$asset"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          tar -xf $archive -C $root
+          $bin = Get-ChildItem -Path $root -Recurse -Filter "clang++.exe" |
+            Where-Object { $_.FullName -match "\\bin\\" } | Select-Object -First 1
+          if (-not $bin) { throw "LLVM 22.1.0 clang++.exe not found under $root" }
+          (Split-Path $bin.FullName -Parent) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & clang++ --version
+
+
+
+      - name: Locate or install the Vulkan SDK
+        id: vulkan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          function Find-VulkanSdk {
+            if ($env:VULKAN_SDK -and (Test-Path "$env:VULKAN_SDK\Bin")) {
+              return Get-Item $env:VULKAN_SDK
+            }
+            if (-not (Test-Path "C:\VulkanSDK")) { return $null }
+            return Get-ChildItem "C:\VulkanSDK" -Directory -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending | Select-Object -First 1
+          }
+
+          $sdk = Find-VulkanSdk
+          if (-not $sdk) {
+            Write-Host "Vulkan SDK not preinstalled; trying winget."
+            if (Get-Command winget -ErrorAction SilentlyContinue) {
+              winget install --id LunarG.VulkanSDK --exact --silent `
+                --accept-package-agreements --accept-source-agreements 2>&1 | Out-Host
+              $sdk = Find-VulkanSdk
+            } else {
+              Write-Host "winget is not available on this runner."
+            }
+          }
+
+          if ($sdk) {
+            Write-Host "Using Vulkan SDK at $($sdk.FullName)"
+            "VULKAN_SDK=$($sdk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "$($sdk.FullName)\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+            "available=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "available=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "::warning title=Vulkan SDK unavailable::Windows graphics configure/build will be skipped."
+          }
+
+      - name: Enable ccache
+        id: ccache
+        if: steps.vulkan.outputs.available == 'true'
+        continue-on-error: true
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: windows-x64-graphics
+          max-size: 500M
+
+      - name: Prepare cache directory
+        if: steps.vulkan.outputs.available == 'true'
+        shell: bash
+        run: mkdir -p build/windows-x64/_deps
+
+      - name: Cache FetchContent dependencies
+        if: steps.vulkan.outputs.available == 'true'
+        uses: actions/cache@v4
+        with:
+          path: build/windows-x64/_deps
+          key: fetch-${{ runner.os }}-windows-x64-graphics-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'engine/CMakeLists.txt', 'engine/**/CMakeLists.txt', 'samples/CMakeLists.txt', 'tests/CMakeLists.txt') }}
+          restore-keys: |
+            fetch-${{ runner.os }}-windows-x64-graphics-
+
+      - name: Configure
+        if: steps.vulkan.outputs.available == 'true'
+        shell: bash
+        run: |
+          launcher=()
+          if [ "${{ steps.ccache.outcome }}" = "success" ] && command -v ccache >/dev/null 2>&1; then
+            launcher=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+          fi
+          cmake --preset windows-x64 -DWHALE_BUILD_SCRIPTING=OFF "${launcher[@]}"
+
+      - name: Build
+        if: steps.vulkan.outputs.available == 'true'
+        shell: bash
+        run: cmake --build --preset windows-x64 --parallel
+
+      - name: Probe the Vulkan device
+        id: vulkandevice
+        if: steps.vulkan.outputs.available == 'true'
+        shell: pwsh
+        run: |
+          $summary = & vulkaninfo --summary 2>&1 | Out-String
+          if ($summary -match "deviceName") {
+            "has_device=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "has_device=false" >> $env:GITHUB_OUTPUT
+            Write-Host "::warning::No Vulkan device exposed; GPU tests will report skips."
+          }
+
+      - name: Test
+        if: steps.vulkan.outputs.available == 'true'
+        shell: bash
+        env:
+          WHALE_REQUIRE_GPU: ${{ steps.vulkandevice.outputs.has_device == 'true' && '1' || '0' }}
+        run: ctest --preset windows-x64 --output-on-failure
+
+      - name: Render samples when a Vulkan device is available
+        if: steps.vulkan.outputs.available == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $summary = & vulkaninfo --summary 2>&1 | Out-String
+          if ($summary -notmatch "deviceName") {
+            Write-Host "::notice::No Vulkan device exposed on this runner; skipping the render smoke test."
+            exit 0
+          }
+          Write-Host $summary
+          & .\build\windows-x64\bin\whale_clear.exe --frames 10
+          if ($LASTEXITCODE -ne 0) { throw "whale_clear failed with exit code $LASTEXITCODE" }
+          & .\build\windows-x64\bin\whale_framegraph.exe --frames 10
+          if ($LASTEXITCODE -ne 0) { throw "whale_framegraph failed with exit code $LASTEXITCODE" }
+
+      - name: Report skipped graphics coverage
+        if: steps.vulkan.outputs.available != 'true'
+        shell: pwsh
+        run: Write-Host "::warning::Vulkan SDK unavailable; Windows graphics coverage was skipped."
+
+  # ---------------------------------------------------------------------------
+  # P5: Linux release artifact and clean-runner smoke test.
+  # The packaging script is the same one developers use; CI only adds Release,
+  # strip, archival, and a fresh runner that never built the tree.
+  # ---------------------------------------------------------------------------
+  package-linux:
+    name: package / linux-x64 (Release artifact)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang cmake ninja-build ccache \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools \
+            glslang-tools libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxinerama-dev libxss-dev libxtst-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols \
+            libegl1-mesa-dev libgles2-mesa-dev
+
+      - name: Enable ccache
+        id: ccache
+        continue-on-error: true
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-x64-package
+          max-size: 500M
+
+      - name: Configure Release
+        shell: bash
+        run: |
+          launcher=()
+          if [ "${{ steps.ccache.outcome }}" = "success" ] && command -v ccache >/dev/null 2>&1; then
+            launcher=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+          fi
+          cmake --preset linux-x64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DWHALE_BUILD_TESTS=OFF \
+            -DWHALE_BUILD_TOOLS=OFF \
+            -DWHALE_BUILD_SCRIPTING=OFF \
+            -DWHALE_PACKAGING=ON \
+            "${launcher[@]}"
+
+      - name: Build
+        shell: bash
+        run: cmake --build --preset linux-x64 --parallel
+
+      - name: Package and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          scripts/package-linux.sh build/linux-x64/bin dist
+          ls -l dist
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  package-linux-clean:
+    name: package / linux-x64 (clean runner)
+    needs: package-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download the Linux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release
+          path: dist
+
+      # Only runtime libraries: no compiler, no Vulkan SDK, no checkout is used
+      # to run the artifact.
+      - name: Install runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools xvfb \
+            libx11-6 libxext6 libxrandr2 libxcursor1 libxi6 libxinerama1 \
+            libxss1 libwayland-client0 libxkbcommon0 libpulse0
+
+      - name: Verify checksums
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS
+
+      - name: Extract outside the workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/whale-artifact"
+          mkdir -p "$app"
+          tar -xzf dist/*.tar.gz -C "$app" --strip-components=1
+          test -x "$app/whale_game"
+          test -x "$app/whale.sh"
+          echo "WHALE_ARTIFACT=$app" >> "$GITHUB_ENV"
+
+      - name: Headless run from an unrelated working directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp
+          "$WHALE_ARTIFACT/whale_game" --headless --frames 120 --print-stats | tee headless.log
+          if grep -q "VUID-" headless.log; then
+            echo "validation errors in headless run" >&2
+            exit 1
+          fi
+
+      - name: Windowed run on software Vulkan
+        shell: bash
+        run: |
+          set -euo pipefail
+          icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name '*lvp*.json' | head -n1)"
+          test -n "$icd"
+          cd /tmp
+          VK_ICD_FILENAMES="$icd" xvfb-run -a "$WHALE_ARTIFACT/whale.sh" \
+            --frames 30 --no-validation | tee windowed.log
+          grep -q "display backend" windowed.log
+          if grep -qE "VUID-" windowed.log; then
+            echo "Vulkan validation errors in windowed run" >&2
+            exit 1
+          fi
+
+  # macOS packaging is preview/non-blocking until a trusted Mac runner is
+  # available. It still builds and ad-hoc signs the real bundle.
+  package-macos:
+    name: package / macos-universal (preview)
+    runs-on: macos-14
+    continue-on-error: true
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan and build tools
+        run: |
+          brew install cmake ninja vulkan-headers vulkan-loader molten-vk glslang
+
+      - name: Configure Release
+        shell: bash
+        run: |
+          export CMAKE_PREFIX_PATH="$(brew --prefix)"
+          export VULKAN_SDK="$(brew --prefix)"
+          cmake --preset macos-universal \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DWHALE_BUILD_TESTS=OFF \
+            -DWHALE_BUILD_TOOLS=OFF \
+            -DWHALE_BUILD_SCRIPTING=OFF
+
+      - name: Build
+        shell: bash
+        run: cmake --build --preset macos-universal --parallel
+
+      - name: Package and ad-hoc sign
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$(brew --prefix)"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          icd="$(find "$prefix" -name 'MoltenVK_icd.json' | head -n1)"
+          test -n "$icd"
+          export WHALE_FRAMEWORKS="$prefix/lib/libvulkan.1.dylib $prefix/lib/libMoltenVK.dylib"
+          export WHALE_VULKAN_ICD="$icd"
+          scripts/package-macos.sh build/macos-universal/bin dist
+          find dist -maxdepth 3 -type f | head -n 20
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  package-macos-clean:
+    name: package / macos-universal (clean runner)
+    needs: package-macos
+    runs-on: macos-14
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - name: Download the macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+          path: dist
+
+      - name: Verify checksums
+        working-directory: dist
+        run: shasum -a 256 -c SHA256SUMS
+
+      - name: Extract and verify the bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/whale-artifact"
+          mkdir -p "$app"
+          ditto -x -k dist/*.zip "$app"
+          test -d "$app/whale.app"
+          codesign --verify --strict --verbose=2 "$app/whale.app"
+          plutil -lint "$app/whale.app/Contents/Info.plist"
+          echo "WHALE_BUNDLE=$app/whale.app" >> "$GITHUB_ENV"
+
+      - name: Headless run from an unrelated working directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp
+          "$WHALE_BUNDLE/Contents/MacOS/whale_game" --headless --frames 120 --print-stats | tee headless.log
+          test -s headless.log
+          if grep -q "VUID-" headless.log; then
+            echo "validation errors in headless run" >&2
+            exit 1
+          fi
+
+      - name: Windowed run (best effort on a shared runner)
+        shell: bash
+        run: |
+          set -euo pipefail
+          icd="$WHALE_BUNDLE/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json"
+          cd /tmp
+          VK_ICD_FILENAMES="$icd" "$WHALE_BUNDLE/Contents/MacOS/whale_game" \
+            --frames 10 --no-validation 2>&1 | tee windowed.log || {
+              echo "::notice::windowed launch failed on the shared runner; headless covers content loading"
+            }
+
+  golden-lavapipe:
+    # Informational only: the committed references were captured on Intel UHD
+    # Graphics, and lavapipe/filtering differences can exceed the default
+    # golden thresholds. Promote to a required job once references are
+    # generated per CI device.
+    name: golden images (lavapipe, informational)
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan, SDL, and shader build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools xvfb \
+            glslang-tools libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxinerama-dev libwayland-dev libxkbcommon-dev
+
+      - name: Configure with golden tests
+        run: cmake --preset linux-x64 -DWHALE_GOLDEN_TESTS=ON
+
+      - name: Build
+        run: cmake --build --preset linux-x64
+
+      - name: Golden images on a software Vulkan device
+        run: xvfb-run -a ctest --test-dir build/linux-x64 -R "^whale_golden" --output-on-failure
+
+      - name: Upload golden artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-images-linux
+          path: build/linux-x64/golden/
+          if-no-files-found: ignore
+
+  build-test-arm64:
+    # ARM64 runners are public previews. Keep them non-blocking until the
+    # toolchains are available on every runner image.
+    name: ${{ matrix.preset }} (preview)
+    continue-on-error: true
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-11-arm
+            preset: windows-arm64
+          - os: ubuntu-24.04-arm
+            preset: linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }} -DWHALE_BUILD_GRAPHICS=OFF -DWHALE_BUILD_SAMPLES=OFF
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }}
+
+
+  # Fast, OS-independent validation of every checked-in GLSL source and the
+  # permutations that samples/CMakeLists.txt builds.
+  shaders:
+    name: shaders / glslangValidator
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install glslang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslang-tools
+
+      - name: Validate shaders
+        shell: bash
+        run: |
+          set -euo pipefail
+          output_dir="$(mktemp -d)"
+
+          validate() {
+            local source="$1"
+            shift
+            echo "glslangValidator $source $*"
+            glslangValidator -V --target-env vulkan1.2 \
+              -Ishaders/glsl/include "$@" "$source" -o "$output_dir/out.spv"
+          }
+
+          for shader in shaders/glsl/*.vert shaders/glsl/*.frag; do
+            validate "$shader"
+          done
+          for shader in samples/*/shaders/*.vert samples/*/shaders/*.frag; do
+            validate "$shader"
+          done
+
+          # Skinned vertex stages and the eight pbr.frag permutations.
+          validate shaders/glsl/pbr.vert -DSKINNING=1
+          validate shaders/glsl/shadow_depth.vert -DSKINNING=1
+          for permutation in $(seq 0 7); do
+            definitions=()
+            if (( permutation & 1 )); then definitions+=(-DALPHA_MASK=1); fi
+            if (( permutation & 2 )); then definitions+=(-DNORMAL_MAP=1); fi
+            if (( permutation & 4 )); then definitions+=(-DDOUBLE_SIDED=1); fi
+            validate shaders/glsl/pbr.frag "${definitions[@]}"
+          done
+
+  # Advisory only: do not block the matrix on pre-existing formatting drift.
+  format:
+    name: clang-format / changed files (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format
+
+      - name: Check changed C++ files
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$base" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            base="$(git rev-list --max-parents=0 HEAD)"
+          fi
+
+          mapfile -t files < <(git diff --name-only --diff-filter=ACMR "$base" HEAD -- '*.cpp' '*.cc' '*.h' '*.hpp')
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No changed C++ files to check."
+            exit 0
+          fi
+
+          clang-format --dry-run --Werror "${files[@]}"

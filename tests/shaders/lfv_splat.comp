@@ -1,0 +1,125 @@
+#version 450
+
+// Full-resolution analytic splat core. One invocation writes one pixel and
+// composites every volume in that pixel's tile list, far-to-near, matching
+// whale::renderer::local_fog::splat_pixel(). Output RGBA16F: rgb = accumulated
+// in-scattering, a = coverage.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct Record {
+    vec4 center_scale;
+    vec4 axis_x_start;
+    vec4 axis_y_offset;
+    vec4 axis_z_priority;
+    vec4 extinction_phase;
+    vec4 albedo;
+    vec4 emissive;
+};
+
+layout(std430, binding = 0) readonly buffer Records { Record records[]; };
+layout(std430, binding = 1) readonly buffer Params {
+    vec4 origin;
+    vec4 direction;
+    vec4 sun_color;
+    vec4 misc;  // x max_distance, y global_start, z ambient, w unused
+    vec4 tiles;     // x tiles_x, y tiles_y, z tile_pixel_size, w max_per_tile
+    vec4 light_dir; // normalized direction toward the sun
+};
+layout(std430, binding = 2) readonly buffer TileList { uint tile_data[]; };
+layout(binding = 3, rgba16f) uniform image2D output_image;
+
+float radial_integral(float t, float b, float c) {
+    return -(c * t + b * t * t + t * t * t / 3.0);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(output_image);
+    if (pixel.x >= size.x || pixel.y >= size.y) {
+        return;
+    }
+
+    uint tiles_x = uint(tiles.x);
+    uint tiles_y = uint(tiles.y);
+    uint tile_px = uint(tiles.z);
+    uint per_tile = uint(tiles.w);
+    uint tx = min(uint(pixel.x) / tile_px, tiles_x - 1u);
+    uint ty = min(uint(pixel.y) / tile_px, tiles_y - 1u);
+    uint base = (ty * tiles_x + tx) * (1u + per_tile);
+    uint count = min(tile_data[base], per_tile);
+
+    vec3 scatter = vec3(0.0);
+    float transmittance = 1.0;
+
+    for (uint slot = 0u; slot < count; ++slot) {
+        uint index = tile_data[base + 1u + slot];
+        Record record = records[index];
+        vec3 center = record.center_scale.xyz;
+        float scale = record.center_scale.w;
+        vec3 axis_x = record.axis_x_start.xyz;
+        vec3 axis_y = record.axis_y_offset.xyz;
+        vec3 axis_z = record.axis_z_priority.xyz;
+
+        vec3 relative = origin.xyz - center;
+        vec3 unit_origin = vec3(dot(relative, axis_x), dot(relative, axis_y),
+                                dot(relative, axis_z)) / scale;
+        vec3 unit_direction = normalize(vec3(dot(direction.xyz, axis_x),
+                                             dot(direction.xyz, axis_y),
+                                             dot(direction.xyz, axis_z)));
+        float b = dot(unit_direction, unit_origin);
+        float c = dot(unit_origin, unit_origin) - 1.0;
+        float disc = b * b - c;
+        if (disc < 0.0 || misc.x <= 0.0) {
+            continue;
+        }
+        float root = sqrt(disc);
+        float start = max(max(misc.y, record.axis_x_start.w) / scale, 0.0);
+        float entry = max(-b - root, start);
+        float exit_t = min(-b + root, misc.x / scale);
+        if (exit_t <= entry || exit_t <= 0.0) {
+            continue;
+        }
+
+        float radial = record.extinction_phase.x * scale *
+                       (radial_integral(exit_t, b, c) - radial_integral(entry, b, c)) * 0.75;
+        radial = max(radial, 0.0);
+        float height_depth = 0.0;
+        if (record.extinction_phase.y > 0.0) {
+            vec3 entry_world = origin.xyz + direction.xyz * (entry * scale);
+            float local_height = dot(entry_world - center, axis_z) - record.axis_y_offset.w;
+            float falloff = max(record.extinction_phase.z, 0.01);
+            float direction_z = dot(direction.xyz, axis_z);
+            float base_exp = exp(clamp(-falloff * local_height, -80.0, 80.0));
+            float exponent = falloff * direction_z;
+            float world_length = (exit_t - entry) * scale;
+            if (abs(exponent) < 1.0e-6) {
+                height_depth = record.extinction_phase.y * base_exp * world_length;
+            } else {
+                float end_factor = exp(clamp(-exponent * world_length, -80.0, 80.0));
+                height_depth = record.extinction_phase.y * base_exp *
+                               (1.0 - end_factor) / exponent;
+            }
+        }
+        height_depth = max(height_depth, 0.0);
+
+        float tr = exp(-radial);
+        float th = exp(-height_depth);
+        float combined = clamp(1.0 - (1.0 - tr) * (1.0 - th), 1.0e-6, 1.0);
+        float coverage = 1.0 - combined;
+        float cos_theta = clamp(dot(direction.xyz, normalize(light_dir.xyz)), -1.0, 1.0);
+        float g = clamp(-record.extinction_phase.w, -0.999, 0.999);
+        float g2 = g * g;
+        float denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-4);
+        float phase = (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
+        vec3 volume_scatter = (record.albedo.xyz *
+                               (sun_color.xyz * phase + vec3(misc.z)) + record.emissive.xyz) * coverage;
+        scatter = scatter * combined + volume_scatter;
+        transmittance *= combined;
+    }
+
+    // misc.w carries the calibrated splat gain; 0 means "not set" and keeps the
+    // original output for callers that still pack the legacy parameter buffer.
+    float gain = misc.w == 0.0 ? 1.0 : misc.w;
+    imageStore(output_image, pixel, vec4(scatter * gain, 1.0 - transmittance));
+}

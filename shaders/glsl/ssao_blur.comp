@@ -1,0 +1,85 @@
+#version 450
+
+// Depth/normal-aware (bilateral) 5x5 blur for the half-resolution SSAO target.
+//
+// Weights combine a linear-depth Gaussian with a normal-dot power. The centre pixel always has
+// weight 1, so a fully rejected neighbourhood leaves the raw AO untouched instead of producing
+// the black "halo" a plain box blur creates across silhouettes.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform SsaoBlurParams {
+    vec4 viewport; // xy = full size, zw = half size
+    vec4 params0;  // x = depth sigma, y = normal power, z = near, w = far
+    vec4 params1;  // x = has normals, y = normals encoded
+} p;
+
+layout(set = 0, binding = 1) uniform sampler2D ao_tex;
+layout(set = 0, binding = 2) uniform sampler2D depth_tex;
+layout(set = 0, binding = 3) uniform sampler2D normal_tex;
+layout(rgba8, set = 0, binding = 4) uniform writeonly image2D out_ao;
+
+float linearize_depth(float depth) {
+    float near_plane = max(p.params0.z, 1.0e-4);
+    float far_plane = max(p.params0.w, near_plane + 1.0e-4);
+    return (near_plane * far_plane) / (far_plane - clamp(depth, 0.0, 1.0) * (far_plane - near_plane));
+}
+
+vec3 load_normal(ivec2 pixel) {
+    vec3 normal = texelFetch(normal_tex, pixel, 0).xyz;
+    if (p.params1.y > 0.5) {
+        normal = normal * 2.0 - 1.0;
+    }
+    return normalize(normal);
+}
+
+void main() {
+    ivec2 half_size = ivec2(p.viewport.zw);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= half_size.x || pixel.y >= half_size.y) {
+        return;
+    }
+
+    vec2 full_size = p.viewport.xy;
+    ivec2 full_pixel = min(pixel * 2 + ivec2(1, 1), ivec2(full_size) - ivec2(1, 1));
+    float center_depth = texelFetch(depth_tex, full_pixel, 0).r;
+    float center_linear = linearize_depth(center_depth);
+    vec3 center_normal = load_normal(full_pixel);
+    float center_ao = texelFetch(ao_tex, pixel, 0).r;
+
+    float sum = center_ao;
+    float weight_sum = 1.0;
+    float depth_sigma = max(p.params0.x, 0.0);
+    float normal_power = max(p.params0.y, 1.0);
+
+    for (int offset_y = -2; offset_y <= 2; ++offset_y) {
+        for (int offset_x = -2; offset_x <= 2; ++offset_x) {
+            if (offset_x == 0 && offset_y == 0) {
+                continue;
+            }
+            ivec2 sample_pixel = clamp(pixel + ivec2(offset_x, offset_y), ivec2(0, 0),
+                                       half_size - ivec2(1, 1));
+            ivec2 sample_full = min(sample_pixel * 2 + ivec2(1, 1), ivec2(full_size) - ivec2(1, 1));
+            float sample_depth = texelFetch(depth_tex, sample_full, 0).r;
+            if (sample_depth >= 0.999999 && center_depth < 0.999999) {
+                continue;
+            }
+            float sample_linear = linearize_depth(sample_depth);
+            float weight = depth_sigma <= 0.0
+                               ? 1.0
+                               : exp(-abs(center_linear - sample_linear) * depth_sigma);
+            if (p.params1.x > 0.5) {
+                float normal_dot = clamp(dot(center_normal, load_normal(sample_full)), 0.0, 1.0);
+                weight *= pow(normal_dot, normal_power);
+            }
+            if (weight <= 0.0) {
+                continue;
+            }
+            sum += texelFetch(ao_tex, sample_pixel, 0).r * weight;
+            weight_sum += weight;
+        }
+    }
+
+    float result = sum / max(weight_sum, 1.0e-4);
+    imageStore(out_ao, pixel, vec4(result, result, result, 1.0));
+}

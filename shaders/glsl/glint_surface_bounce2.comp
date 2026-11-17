@@ -1,0 +1,380 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Glint L2 second-bounce radiosity (glint-bounce2, stage 1).
+//
+// Runs after glint.surface_integrate and reads the *same* probe SH the first generation integrated,
+// so the second generation is the first bounce's response applied once more through the surface
+// albedo. It writes a separate buffer (binding 11) that consumers add to the first generation by
+// the user gain; the first-generation atlas is never modified, which is what keeps the flag-off
+// path byte-identical.
+//
+// This is the GPU twin of renderer::glint_bounce2_irradiance() in
+// engine/renderer/src/GlintBounce2.cpp. The scalar reference, per texel and per channel:
+//
+//   E2 = clamp(gain * albedo * E1, 0, max_radiance)
+//
+// The clamp is the firefly guard that makes `E1 + gain * E2` bounded for every gain in [0, 1].
+//
+// The pass runs on the same 32 x 32 quarter-resolution grid as integration and dispatches one
+// invocation per indirect texel of every resident card, so it never touches the probe buffer and
+// cannot race the onward read that deferred lighting performs.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#define GLINT_SURFACE_BOUNCE2_TOTAL 1
+#define GLINT_SURFACE_NEAR_FIELD 1
+// Taps per texel for the near-field gather. Mirrors kGlintNearFieldTaps in
+// engine/renderer/include/whale/renderer/GlintNearField.h.
+#define GLINT_NEAR_FIELD_TAPS 8u
+// Relative band the gather may move a texel, mirroring kGlintNearFieldBand.
+#define GLINT_NEAR_FIELD_BAND 0.25
+// Depth-aware tap rejection (stage 3). The tolerance and validity rule mirror both
+// kGlintNearFieldDepthTolerance / kGlintNearFieldMaxDepth in GlintNearField.h and the per-tap test
+// glint_sample_surface already runs on the same surface records.
+#define GLINT_NEAR_FIELD_DEPTH_TOLERANCE 0.08
+#define GLINT_NEAR_FIELD_MAX_DEPTH 1.001
+// counts.w flag bit the CPU sets for --glint-near-field-depth. Mirrors kGlintQualityNearFieldDepth
+// in engine/renderer/include/whale/renderer/Glint.h.
+#define GLINT_SURFACE_FLAG_NEAR_FIELD_DEPTH 1024u
+// Ray-occluded tap rejection (stage 3.1). Both segment endpoints are lifted this far along the card
+// plane normal before the traverser is asked, mirroring kGlintNearFieldRayBias in GlintNearField.h
+// and the start bias the local-light shadow rays use (GLINT_LOCAL_SHADOW_START_BIAS in
+// glint_surface.glsl). The traverser never blocks a segment whose origin is inside or on a box, so
+// the lift is not about self-shadowing: it raises the segment to a 2 cm sample height so an
+// occluder standing on the surface - whose bottom face shares the card plane - is intersected
+// solidly instead of exactly on the boundary, where depth quantisation can turn the block into a
+// miss.
+#define GLINT_NEAR_FIELD_RAY_BIAS 0.02
+#include "glint_surface.glsl"
+
+// Previous-frame lit colour, gathered by the near-field stage below. Declared here rather than in
+// glint_surface.glsl because no other surface-cache shader reads it; the descriptor set still has
+// the binding, so a pass that does not declare it is unaffected.
+// Evaluates the four L1 probe coefficients along the card normal. Identical to the integration
+// pass's glint_sh_irradiance: greyscale (average of the three channels), because the second
+// generation is an irradiance scalar per texel in this stage.
+float glint_bounce2_sh(uint base, vec3 normal, vec3 axis_u, vec3 axis_v) {
+    vec3 card_normal = cross(axis_u, axis_v);
+    float x = dot(normal, axis_u);
+    float y = dot(normal, axis_v);
+    float z = dot(normal, card_normal);
+    vec3 c0 = glint_probe_read(base, 0u);
+    vec3 c1 = glint_probe_read(base, 1u);
+    vec3 c2 = glint_probe_read(base, 2u);
+    vec3 c3 = glint_probe_read(base, 3u);
+    vec3 result = c0 * (GLINT_SURFACE_PI * 0.282095);
+    result += c1 * (2.0 * GLINT_SURFACE_PI / 3.0 * 0.488603 * y);
+    result += c2 * (2.0 * GLINT_SURFACE_PI / 3.0 * 0.488603 * z);
+    result += c3 * (2.0 * GLINT_SURFACE_PI / 3.0 * 0.488603 * x);
+    return max((result.x + result.y + result.z) / 3.0, 0.0);
+}
+
+float glint_bounce2_probe(uint card, uint px, uint py, vec3 normal, vec3 axis_u, vec3 axis_v,
+                          uint probes_per_axis) {
+    px = min(px, probes_per_axis - 1u);
+    py = min(py, probes_per_axis - 1u);
+    return glint_bounce2_sh(glint_probe_base(card, px, py), normal, axis_u, axis_v);
+}
+
+// The surface albedo at the page texel that owns this indirect texel, so the second generation is
+// modulated by the colour of the surface it lands on. Only the albedo is read: glint_sample_surface
+// also computes the surface's radiance, which would recurse through glint_sample_indirect_total and
+// read this pass's own output. A miss returns white - the albedo is already accounted for inside the
+// probe SH (the first generation is irradiance), and a white fallback avoids darkening a texel
+// whose page has not been captured yet.
+vec3 glint_bounce2_albedo(uint card, vec2 uv) {
+    uint page;
+    uint base_x;
+    uint base_y;
+    uint texels;
+    uint level;
+    glint_page_address(card, page, base_x, base_y, texels, level);
+    uint base = glint_surface_base(page, base_x, base_y, texels);
+    // Nearest albedo, decoded exactly like glint_sample_surface decodes word 0: the surface records
+    // packUnorm4x8(albedo.rgb, coverage) and glint_decode_albedo undoes the sqrt the encoder applied.
+    // An uncaptured texel has coverage 0, and returning white there means the second generation
+    // stays neutral instead of turning black where a card has not been captured yet.
+    vec2 p = clamp(uv * float(texels) - 0.5, vec2(0.0), vec2(float(texels) - 1.0));
+    ivec2 nearest = ivec2(floor(p));
+    uint x = uint(max(nearest.x, 0));
+    uint y = uint(max(nearest.y, 0));
+    uint word0 = glint_surface_word(base, texels, x, y, 0u);
+    if (unpackUnorm4x8(word0).a <= 0.5) {
+        return vec3(1.0);
+    }
+    return clamp(glint_decode_albedo(word0), vec3(0.0), vec3(1.0));
+}
+
+#if GLINT_SURFACE_NEAR_FIELD
+// Deterministic cosine-weighted ring around `normal`, mirroring glint_near_field_taps() in
+// engine/renderer/src/GlintNearField.cpp. No noise: the gather needs no temporal filter, so a still
+// frame cannot shimmer.
+vec3 glint_near_field_direction(vec3 normal, uint index) {
+    vec3 n = normalize(normal + vec3(0.0, 1.0e-6, 0.0));
+    vec3 helper = abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(helper, n));
+    vec3 bitangent = cross(n, tangent);
+    float fraction = float(index) / float(GLINT_NEAR_FIELD_TAPS);
+    float azimuth = 6.28318530718 * fraction;
+    float ring = (index % 2u) == 0u ? 0.35 : 0.75;
+    float cos_theta = clamp(1.0 - ring * ring, 1.0e-3, 1.0);
+    float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+    return normalize(n * cos_theta +
+                     (tangent * cos(azimuth) + bitangent * sin(azimuth)) * sin_theta);
+}
+
+// Direct radiance of one surface-atlas texel: albedo * (direct irradiance) / pi plus the emissive
+// term, plus the texel's decoded card-space depth for the stage 3 visibility test. The indirect
+// atlas is deliberately not read here - this pass writes the second generation that the indirect
+// atlas feeds, so sampling it back would close a loop inside one dispatch.
+bool glint_near_field_texel(uint card, uint base, uint texels, uint x, uint y, out vec3 radiance,
+                            out float depth) {
+    radiance = vec3(0.0);
+    depth = 0.0;
+    if (x >= texels || y >= texels) {
+        return false;
+    }
+    uint word0 = glint_surface_word(base, texels, x, y, 0u);
+    if (unpackUnorm4x8(word0).a <= 0.5) {
+        return false;
+    }
+    depth = glint_decode_depth(glint_surface_word(base, texels, x, y, 1u));
+    vec3 albedo = clamp(glint_decode_albedo(word0), vec3(0.0), vec3(1.0));
+    vec3 direct = glint_decode_direct(glint_surface_word(base, texels, x, y, 3u),
+                                      glint_surface_word(base, texels, x, y, 4u));
+    vec3 emissive = glint_decode_emissive(glint_surface_word(base, texels, x, y, 2u));
+    // glint_decode_direct returns irradiance already divided by pi in this file's convention, so the
+    // outgoing radiance is albedo * direct + emissive. The same expression the surface sampler uses
+    // for its radiance term minus the indirect part.
+    radiance = albedo * direct + emissive;
+    return !any(isnan(radiance)) && !any(isinf(radiance));
+}
+
+// Depth-aware visibility of one tap (stage 3), mirroring glint_near_field_tap_visible() in
+// engine/renderer/src/GlintNearField.cpp and the per-tap test glint_sample_surface already runs: a
+// tap is visible when both depths are decoded, both surfaces exist, and the card-space depths agree
+// within the tolerance (strict <). An unusable centre depth disables the test for the whole gather,
+// exactly like ray_depth < 0.0 disables it in glint_sample_surface.
+bool glint_near_field_tap_visible(float centre_depth, float tap_depth, float tolerance) {
+    // A non-positive or broken tolerance disables the test: the gather keeps the pre-stage-3
+    // behaviour, which is what the flag-off frame hashes depend on.
+    if (!(tolerance > 0.0)) {
+        return true;
+    }
+    // An unusable centre depth has no reference, exactly like ray_depth < 0.0 in
+    // glint_sample_surface: every tap is accepted and coverage alone decides the blend.
+    if (isnan(centre_depth) || isinf(centre_depth) || centre_depth > GLINT_NEAR_FIELD_MAX_DEPTH) {
+        return true;
+    }
+    // A tap without a decoded surface depth is background: it can never light the centre texel.
+    if (isnan(tap_depth) || isinf(tap_depth) || tap_depth > GLINT_NEAR_FIELD_MAX_DEPTH) {
+        return false;
+    }
+    return abs(tap_depth - centre_depth) < GLINT_NEAR_FIELD_DEPTH_TOLERANCE;
+}
+
+// Ray-occluded tap rejection (stage 3.1), mirroring glint_near_field_segment_occluded() in
+// engine/renderer/src/GlintNearField.cpp. The depth layer above can only see geometric steps
+// recorded inside the tap's card; a box the card does not capture - a partition standing between two
+// texels of the same wall, the cross-card leak the near-field documentation describes - is invisible
+// to it. This layer lifts both endpoints along the card plane normal and asks the scene traverser
+// whether anything stands between them. The traverser is the same glint_scene_occluded the
+// local-light shadow rays use, entry epsilons and inside-or-on rule included, so a surface never
+// blocks its own taps. The lift raises both endpoints to a 2 cm sample height above the card plane:
+// an occluder standing on the surface (a slab, a curb) shares that plane with its bottom face, and
+// a zero-lift segment would cross it exactly on the boundary where depth quantisation can turn the
+// block into a miss, while the lifted segment intersects it solidly.
+bool glint_near_field_ray_blocked(vec3 centre_point, vec3 tap_point, vec3 normal) {
+    vec3 origin = centre_point + normal * GLINT_NEAR_FIELD_RAY_BIAS;
+    vec3 delta = (tap_point + normal * GLINT_NEAR_FIELD_RAY_BIAS) - origin;
+    float distance = length(delta);
+    // A degenerate or non-finite segment never occludes; the traversal epsilons handle the rest.
+    if (!(distance > 1.0e-4)) {
+        return false;
+    }
+    return glint_scene_occluded(origin, delta / distance, distance);
+}
+
+// Near-field irradiance gathered from the card's own surface atlas. The neighbour ring gives the
+// second generation the local light distribution (a lamp pool a few centimetres away) that a probe
+// covering the whole card page smears out. Coverage is the share of the cosine mass that landed on
+// captured, visible texels, so an uncaptured card falls back to the probe field untouched.
+float glint_near_field_irradiance(uint card, vec2 uv, vec3 normal, float radius, out float coverage) {
+    coverage = 0.0;
+    float strength = clamp(sp.secondary.z, 0.0, 1.0);
+    uint page;
+    uint base_x;
+    uint base_y;
+    uint texels;
+    uint level;
+    glint_page_address(card, page, base_x, base_y, texels, level);
+    if (strength <= 0.0 || radius <= 0.0 || texels == 0u) {
+        return 0.0;
+    }
+    uint base = glint_surface_base(page, base_x, base_y, texels);
+    // Radius arrives in metres and the gather runs in texel space, so it is divided by the card's
+    // texel size on each axis. A card is authored in metres, so this stays physically scaled.
+    float texel_u = max(glint_card_extent_u(card), 1.0e-3) / float(texels);
+    float texel_v = max(glint_card_extent_v(card), 1.0e-3) / float(texels);
+    // Depth-aware tap rejection (stage 3). The centre texel anchors the test: a tap on a surface
+    // whose card-space depth disagrees with the centre lies across a geometric edge (another wall,
+    // an occluder in front) and must not light this texel. The rule is the one glint_sample_surface
+    // already runs per tap, so both readers of the surface record agree on what "near" means. A
+    // tolerance of 0 keeps the gather depth-blind - the pre-stage-3 path the flag-off frame hashes
+    // reproduce - and an uncaptured centre leaves it at 0 because the texel has no surface to
+    // reference.
+    float centre_depth = 0.0;
+    float depth_tolerance = 0.0;
+    // Ray layer state (stage 3.1). The centre texel's world point anchors every tap segment, and
+    // the layer only arms when that point is real: a centre without a usable decoded depth keeps
+    // the whole gather visibility-blind, exactly like the depth layer. Both stay inert unless the
+    // flag bit is set, so the flag-off path writes the same words it always did.
+    vec3 centre_point = vec3(0.0);
+    bool ray_layer = false;
+    if ((sp.counts.w & GLINT_SURFACE_FLAG_NEAR_FIELD_DEPTH) != 0u) {
+        vec2 centre_p = clamp(uv * float(texels) - 0.5, vec2(0.0), vec2(float(texels) - 1.0));
+        uint centre_x = uint(max(ivec2(floor(centre_p)).x, 0));
+        uint centre_y = uint(max(ivec2(floor(centre_p)).y, 0));
+        if (centre_x < texels && centre_y < texels &&
+            unpackUnorm4x8(glint_surface_word(base, texels, centre_x, centre_y, 0u)).a > 0.5) {
+            depth_tolerance = GLINT_NEAR_FIELD_DEPTH_TOLERANCE;
+            centre_depth =
+                glint_decode_depth(glint_surface_word(base, texels, centre_x, centre_y, 1u));
+            // A background centre depth has no surface to project, the same validity rule the
+            // depth layer applies: leave the ray layer disarmed for the whole gather.
+            if (centre_depth <= GLINT_NEAR_FIELD_MAX_DEPTH) {
+                centre_point =
+                    glint_card_position(card, (vec2(centre_x, centre_y) + 0.5) / float(texels),
+                                        centre_depth);
+                ray_layer = true;
+            }
+        }
+    }
+    vec3 sum = vec3(0.0);
+    float kept = 0.0;
+    float total = 0.0;
+    for (uint index = 0u; index < GLINT_NEAR_FIELD_TAPS; ++index) {
+        vec3 direction = glint_near_field_direction(normal, index);
+        float cosine = clamp(dot(direction, normal), 0.0, 1.0);
+        total += cosine;
+        // The tap walks the card plane; the normal component only changes which texel is read, so it
+        // is projected out before the offset is converted to texels.
+        vec3 planar = direction - normal * dot(direction, normal);
+        float length = max(length(planar), 1.0e-5);
+        vec2 offset = vec2(dot(planar / length, glint_card_axis_u(card)) * radius / texel_u,
+                           dot(planar / length, glint_card_axis_v(card)) * radius / texel_v);
+        ivec2 tap = ivec2(floor(uv * float(texels) + offset));
+        // The tap texel the radiance is read from is also the tap endpoint the ray layer projects,
+        // so the segment endpoints and the sampled surface always agree.
+        uint tap_x = uint(max(tap.x, 0));
+        uint tap_y = uint(max(tap.y, 0));
+        vec3 radiance;
+        float tap_depth;
+        if (!glint_near_field_texel(card, base, texels, tap_x, tap_y, radiance, tap_depth)) {
+            continue;
+        }
+        // A depth-rejected tap leaves both the sum and the kept mass alone while still counting in
+        // the total: coverage drops toward the probe fallback instead of the gather being
+        // renormalised up over an occluder.
+        if (!glint_near_field_tap_visible(centre_depth, tap_depth, depth_tolerance)) {
+            continue;
+        }
+        // Ray-occluded rejection (stage 3.1), the layer that reaches the occlusion the depth layer
+        // cannot: the segment runs between the two texels' world points, lifted off the card plane,
+        // and a box standing between them rejects the tap the same way a depth step does - dropped
+        // from the kept mass, still counted in the total.
+        if (ray_layer) {
+            vec3 tap_point =
+                glint_card_position(card, (vec2(tap_x, tap_y) + 0.5) / float(texels), tap_depth);
+            if (glint_near_field_ray_blocked(centre_point, tap_point, normal)) {
+                continue;
+            }
+        }
+        sum += radiance * cosine;
+        kept += cosine;
+    }
+    if (kept <= 0.0 || total <= 0.0) {
+        return 0.0;
+    }
+    coverage = clamp(kept / total, 0.0, 1.0);
+    // Cosine weighted and normalised, so the irradiance is pi times the mean radiance - the same
+    // quantity the probe field stores, which is what lets one replace the other.
+    float gray = (sum.x + sum.y + sum.z) / 3.0;
+    return GLINT_SURFACE_PI * gray / kept;
+}
+#endif
+
+void main() {
+    uint card = gl_WorkGroupID.z;
+    if (card >= sp.counts.x) {
+        return;
+    }
+    if (glint_page_level(card) != 0u) {
+        return;
+    }
+    ivec2 texel = ivec2(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy);
+    if (texel.x >= int(GLINT_SURFACE_INDIRECT) || texel.y >= int(GLINT_SURFACE_INDIRECT)) {
+        return;
+    }
+
+    uint probes_per_axis = sp.tracing.y;
+    if (probes_per_axis == 0u) {
+        return;
+    }
+    vec2 uv = (vec2(texel) + 0.5) / float(GLINT_SURFACE_INDIRECT);
+    vec2 coordinate = uv * float(probes_per_axis) - 0.5;
+    ivec2 base = ivec2(floor(coordinate));
+    vec2 f = coordinate - vec2(base);
+    vec3 normal = glint_card_normal(card);
+    vec3 axis_u = glint_card_axis_u(card);
+    vec3 axis_v = glint_card_axis_v(card);
+
+    // Bilinear probe interpolation, identical to glint.surface_integrate.
+    float e00 = glint_bounce2_probe(card, uint(max(base.x, 0)), uint(max(base.y, 0)), normal,
+                                    axis_u, axis_v, probes_per_axis);
+    float e10 = glint_bounce2_probe(card, uint(max(base.x + 1, 0)), uint(max(base.y, 0)), normal,
+                                    axis_u, axis_v, probes_per_axis);
+    float e01 = glint_bounce2_probe(card, uint(max(base.x, 0)), uint(max(base.y + 1, 0)), normal,
+                                    axis_u, axis_v, probes_per_axis);
+    float e11 = glint_bounce2_probe(card, uint(max(base.x + 1, 0)), uint(max(base.y + 1, 0)),
+                                    normal, axis_u, axis_v, probes_per_axis);
+    float top = mix(e00, e10, f.x);
+    float bottom = mix(e01, e11, f.x);
+    float irradiance = max(mix(top, bottom, f.y), 0.0);
+
+    // The gain is written by the CPU into the secondary block so no existing parameter slot is
+    // overloaded. A zero gain (flag off, or the user set 0) writes zero, which the consumer's
+    // glint_indirect_total returns as the first generation untouched.
+    float gain = clamp(sp.secondary.x, 0.0, 1.0);
+    vec3 albedo = glint_bounce2_albedo(card, uv);
+#if GLINT_SURFACE_NEAR_FIELD
+    // The gather replaces part of the probe irradiance instead of being added to it: both estimators
+    // describe the same incoming light, so adding them would double count and the second bounce
+    // would then be built on an over-bright first generation.
+    float near_coverage = 0.0;
+    float near_irradiance =
+        glint_near_field_irradiance(card, uv, normal, sp.secondary.w, near_coverage);
+    float share = clamp(near_coverage * clamp(sp.secondary.z, 0.0, 1.0), 0.0, 1.0);
+    // Band the gather around the probe value before blending. The probe carries the calibrated
+    // absolute irradiance (sky visibility and sun included) and the gather only knows the local
+    // neighbourhood, so it may sharpen the field but not re-expose it: unbounded, the same scene
+    // measured +17% mean luminance, which is a brighter second bounce rather than a more detailed
+    // one.
+    near_irradiance = clamp(near_irradiance, irradiance * (1.0 - GLINT_NEAR_FIELD_BAND),
+                            irradiance * (1.0 + GLINT_NEAR_FIELD_BAND));
+    irradiance = max(irradiance + share * (near_irradiance - irradiance), 0.0);
+#endif
+    // The atlas stores the physical second generation, at unit gain. Every consumer applies the
+    // gain from sp.secondary.x exactly once (glint_sample_indirect_total does `first + gain*second`),
+    // so baking the gain in here as well would square it.
+    vec3 second = albedo * vec3(irradiance);
+    second = clamp(second, vec3(0.0), vec3(sp.secondary.y));
+    if (any(isnan(second)) || any(isinf(second))) {
+        second = vec3(0.0);
+    }
+
+    uint index = glint_indirect_index(card, uint(texel.x), uint(texel.y)) * 2u;
+    bounce2.data[index] = packHalf2x16(vec2(second.x, second.y));
+    bounce2.data[index + 1u] = packHalf2x16(vec2(second.z, 0.0));
+}

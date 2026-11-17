@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Device-side weighted-blended OIT resolve. One invocation per output pixel; reads the fixed-point
+// sums written by strata_sw_oit_accum.comp, writes one packed RGBA8 word and copies the two
+// counters to the tail of the target buffer. It also clears the accumulation slots for the
+// next record(), so the opt-in needs no extra clear dispatch and does not touch the existing
+// clear/depth/id/resolve dispatches.
+//
+// Compile with: whale_compile_test_shader("strata_sw_oit_resolve.comp.spv"
+//                                        "strata_sw_oit_resolve.comp"
+//                                        "-I${CMAKE_SOURCE_DIR}/shaders/glsl/include")
+
+
+#include "strata_sw_oit.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main() {
+    uvec2 position = gl_GlobalInvocationID.xy;
+    if (position.x >= pc.extent_mode.x || position.y >= pc.extent_mode.y) {
+        return;
+    }
+    const uint pixel_count = pc.extent_mode.x * pc.extent_mode.y;
+    oit_resolve_pixel(position.y * pc.extent_mode.x + position.x, pixel_count);
+}

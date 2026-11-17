@@ -1,0 +1,16 @@
+{
+  "package": "m16-deps",
+  "assets": [
+    {
+      "name": "derived",
+      "type": "mesh",
+      "source": "cube.gltf",
+      "dependencies": ["base"]
+    },
+    {
+      "name": "base",
+      "type": "mesh",
+      "source": "cube.gltf"
+    }
+  ]
+}

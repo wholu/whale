@@ -1,0 +1,114 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Glint L2 reflection denoise: temporal reprojection with a 3 x 3 neighbourhood clamp, followed by
+// a variance-guided bilateral spatial filter. The neighbourhood clamp is the Karis 2014 rule; the
+// depth/normal-weighted spatial taps follow the SVGF idea (Schied et al. 2017). Half resolution.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "glint_surface.glsl"
+
+layout(set = 0, binding = 11) uniform sampler2D trace_tex;
+layout(set = 0, binding = 12) uniform sampler2D history_tex;
+layout(set = 0, binding = 13) uniform sampler2D depth_tex;
+layout(set = 0, binding = 14) uniform sampler2D normal_tex;
+layout(set = 0, binding = 15, rgba16f) uniform writeonly image2D out_reflection;
+
+vec3 world_from_depth(vec2 uv, float depth) {
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 world = sp.inverse_view_projection * clip;
+    return world.xyz / max(world.w, 1.0e-6);
+}
+
+void main() {
+    ivec2 half_size = ivec2(sp.viewport.zw);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= half_size.x || pixel.y >= half_size.y) {
+        return;
+    }
+    ivec2 full_size = ivec2(sp.viewport.xy);
+    ivec2 full_pixel = min(pixel * 2 + ivec2(1, 1), full_size - ivec2(1, 1));
+    vec4 current = texelFetch(trace_tex, pixel, 0);
+    float depth = texelFetch(depth_tex, full_pixel, 0).r;
+    if (depth >= 0.9999 || current.a <= 1.0e-4) {
+        imageStore(out_reflection, pixel, vec4(0.0));
+        return;
+    }
+    vec3 normal = normalize(texelFetch(normal_tex, full_pixel, 0).xyz);
+    vec2 uv = (vec2(full_pixel) + 0.5) / vec2(full_size);
+    vec3 world_position = world_from_depth(uv, depth);
+    vec4 previous_clip = sp.previous_view_projection * vec4(world_position, 1.0);
+    vec2 previous_uv = vec2(previous_clip.x / max(previous_clip.w, 1.0e-5) * 0.5 + 0.5,
+                            0.5 - previous_clip.y / max(previous_clip.w, 1.0e-5) * 0.5);
+
+    vec3 sum = vec3(0.0);
+    vec3 sum_squared = vec3(0.0);
+    float weight_sum = 0.0;
+    for (int oy = -1; oy <= 1; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
+            ivec2 tap = clamp(pixel + ivec2(ox, oy), ivec2(0), half_size - ivec2(1));
+            vec4 value = texelFetch(trace_tex, tap, 0);
+            if (value.a <= 1.0e-4) {
+                continue;
+            }
+            float weight = 1.0;
+            sum += value.rgb;
+            sum_squared += value.rgb * value.rgb;
+            weight_sum += weight;
+        }
+    }
+    if (weight_sum <= 0.0) {
+        imageStore(out_reflection, pixel, current);
+        return;
+    }
+    vec3 mean = sum / weight_sum;
+    vec3 variance = max(sum_squared / weight_sum - mean * mean, vec3(0.0));
+    vec3 deviation = sqrt(variance) * 1.5 + 0.002;
+    vec3 history = current.rgb;
+    if (previous_uv.x >= 0.0 && previous_uv.x <= 1.0 && previous_uv.y >= 0.0 &&
+        previous_uv.y <= 1.0) {
+        history = textureLod(history_tex, previous_uv, 0.0).rgb;
+    }
+    if (any(isnan(history)) || any(isinf(history))) {
+        history = mean;
+    }
+    history = clamp(history, mean - deviation, mean + deviation);
+    // SVGF-lite: more new data where the local distribution is wide (disocclusion / moving
+    // highlight), less where it is flat. Gated by the denoise bit so the R12 L2 path keeps its
+    // documented 0.12 blend exactly.
+    float alpha = 0.12;
+    if ((sp.counts.w & 8u) != 0u) {
+        float variance_magnitude = dot(deviation, vec3(0.3333));
+        alpha = clamp(0.12 * (1.0 + variance_magnitude * 8.0), 0.05, 0.4);
+    }
+    vec3 temporal = mix(history, current.rgb, alpha);
+
+    vec3 spatial = temporal;
+    float spatial_weight = 1.0;
+    for (int index = 0; index < 4; ++index) {
+        ivec2 offset = index == 0 ? ivec2(1, 0) : (index == 1 ? ivec2(-1, 0)
+                                    : (index == 2 ? ivec2(0, 1) : ivec2(0, -1)));
+        ivec2 tap = clamp(pixel + offset, ivec2(0), half_size - ivec2(1));
+        ivec2 tap_full = clamp(tap * 2 + ivec2(1, 1), ivec2(0), full_size - ivec2(1));
+        float tap_depth = texelFetch(depth_tex, tap_full, 0).r;
+        if (tap_depth >= 0.9999) {
+            continue;
+        }
+        vec3 tap_normal = normalize(texelFetch(normal_tex, tap_full, 0).xyz);
+        float depth_weight = exp(-abs(tap_depth - depth) * 400.0);
+        float normal_weight = pow(max(dot(normal, tap_normal), 0.0), 16.0);
+        float weight = depth_weight * normal_weight;
+        spatial += texelFetch(trace_tex, tap, 0).rgb * weight;
+        spatial_weight += weight;
+    }
+    spatial /= spatial_weight;
+    if (any(isnan(spatial)) || any(isinf(spatial))) {
+        spatial = temporal;
+    }
+    imageStore(out_reflection, pixel, vec4(clamp(spatial, vec3(0.0), vec3(64.0)), current.a));
+}
+
+
+
+

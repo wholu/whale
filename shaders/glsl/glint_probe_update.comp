@@ -1,0 +1,305 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Glint L1 probe update. One 8x8 group per probe:
+//   * gathers the probe's rays into the octahedral irradiance and depth-moment maps,
+//   * blends with the previous frame using an adaptive hysteresis,
+//   * thread (0,0) advances the relocation state for the next frame.
+// The pass reads and writes the same storage images one texel at a time, so no ping-pong atlas
+// is needed and every texel is owned by exactly one invocation.
+
+#include "glint.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform GlintVolume {
+    vec4 origin;
+    vec4 spacing;
+    uvec4 dims;
+    vec4 params;
+    uvec4 tracing;
+    uvec4 atlas;
+    vec4 sun_direction;
+    vec4 sun_color;
+    vec4 sky_ambient;
+    uvec4 scene;
+    vec4 camera_position;
+    vec4 limits;
+    uvec4 quality;
+    vec4 world;
+    uvec4 residency;
+    uvec4 anchors;
+} glint;
+
+struct GlintProbeState {
+    vec4 offset_blend;
+    vec4 normal_frames;
+};
+
+struct GlintRay {
+    vec4 radiance_distance;
+    vec4 normal_hit;
+    vec4 direction;
+};
+
+struct GlintBounds {
+    vec4 minimum;
+    vec4 maximum;
+    vec4 stats;
+};
+
+layout(set = 0, binding = 1, std430) buffer ProbeStates {
+    GlintProbeState probe_states[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer SceneBoxes {
+    vec4 scene_boxes[];
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer Rays {
+    GlintRay rays[];
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer ProbeBounds {
+    GlintBounds bounds[];
+};
+
+layout(set = 0, binding = 5, std430) readonly buffer ProbeSchedule {
+    uint schedule[];
+};
+
+layout(set = 1, binding = 0, rgba16f) uniform image2D irradiance_atlas;
+layout(set = 1, binding = 1, rgba16f) uniform image2D depth_atlas;
+
+void main() {
+    if (glint.tracing.w == 0u) {
+        return;
+    }
+    uint local_probe = gl_WorkGroupID.z;
+    if (local_probe >= glint.scene.z) {
+        return;
+    }
+    uint probe = glint.world.x > 0.5 ? schedule[local_probe]
+                                     : (glint.scene.y + local_probe) % glint.dims.w;
+    uint x = probe % glint.dims.x;
+    uint y = (probe / glint.dims.x) % glint.dims.y;
+    uint z = probe / (glint.dims.x * glint.dims.y);
+    // World mode rotates the local cell into its resident atlas tile. With world disabled the
+    // rotation is zero and `slot` is exactly `probe`, preserving the R12 path.
+    uvec3 local_coord = uvec3(x, y, z);
+    uvec3 slot_coord = glint_probe_slot(local_coord, glint.dims.xyz, glint.residency.xyz);
+    uint slot = glint_slot_linear(slot_coord, glint.dims.xyz);
+    uint texel_x = gl_LocalInvocationID.x;
+    uint texel_y = gl_LocalInvocationID.y;
+    uint ray_count = glint.tracing.x;
+    if ((glint.quality.x & 2u) != 0u) {
+        ray_count = clamp(uint(bounds[slot].stats.x + 0.5), 8u, glint.tracing.x);
+    }
+    // The ray record stride is always the fixed R12 ray count so adaptive budgets cannot alias.
+    uint ray_base = local_probe * glint.tracing.x;
+
+    uint tiles_x = max(glint.atlas.z, 1u);
+    uint tile_x = slot % tiles_x;
+    uint tile_y = slot / tiles_x;
+    uint irr_stride = glint.atlas.x + 2u * GLINT_BORDER;
+    uint depth_stride = glint.atlas.y + 2u * GLINT_BORDER;
+    ivec2 irr_coord = ivec2(tile_x * irr_stride + 1u + texel_x,
+                            tile_y * irr_stride + 1u + texel_y);
+    ivec2 depth_coord = ivec2(tile_x * depth_stride + 1u + texel_x,
+                              tile_y * depth_stride + 1u + texel_y);
+
+    vec3 irradiance_sum = vec3(0.0);
+    float irradiance_weight = 0.0;
+    float depth_sum = 0.0;
+    float depth_squared_sum = 0.0;
+    float depth_weight = 0.0;
+    float backface_ratio = 0.0;
+    float mean_hit_distance = glint.params.z;
+    vec3 average_hit_normal = vec3(0.0, 1.0, 0.0);
+
+    float hit_distance_sum = 0.0;
+    float hit_count = 0.0;
+    float backface_count = 0.0;
+    vec3 normal_sum = vec3(0.0);
+
+    for (uint ray = 0u; ray < ray_count; ++ray) {
+        vec4 radiance_distance = rays[ray_base + ray].radiance_distance;
+        vec4 normal_hit = rays[ray_base + ray].normal_hit;
+        vec3 basis = normalize(rays[ray_base + ray].direction.xyz);
+        float distance = radiance_distance.w;
+        vec3 radiance = radiance_distance.xyz;
+
+        // Irradiance gather: 2x2 tent splat in octahedral texel space, weighted by the cosine to
+        // the texel direction so back-facing rays do not bias the stored irradiance.
+        vec2 encoded = octahedral_encode(basis);
+        vec2 texel_position = encoded * float(glint.atlas.x) - 0.5;
+        vec2 base = floor(texel_position);
+        vec2 fraction = texel_position - base;
+        for (int oy = 0; oy <= 1; ++oy) {
+            for (int ox = 0; ox <= 1; ++ox) {
+                vec2 tap = base + vec2(float(ox), float(oy));
+                if (tap.x < 0.0 || tap.y < 0.0 || tap.x > float(glint.atlas.x) - 1.0 ||
+                    tap.y > float(glint.atlas.x) - 1.0) {
+                    continue;
+                }
+                float tent = (ox == 0 ? 1.0 - fraction.x : fraction.x) *
+                             (oy == 0 ? 1.0 - fraction.y : fraction.y);
+                if (tent <= 0.0) {
+                    continue;
+                }
+                ivec2 tap_texel = ivec2(tap);
+                vec3 tap_direction = glint_octahedral_texel_direction(
+                    uint(tap_texel.x), uint(tap_texel.y), glint.atlas.x);
+                float cosine = max(dot(basis, tap_direction), 0.0);
+                float weight = tent * cosine;
+                if (weight <= 0.0) {
+                    continue;
+                }
+                if (tap_texel.x == int(texel_x) && tap_texel.y == int(texel_y)) {
+                    irradiance_sum += radiance * weight;
+                    irradiance_weight += weight;
+                }
+            }
+        }
+
+        // Depth moments: tent splat of the hit distance (or the trace limit on a miss).
+        vec2 depth_texel_position = encoded * float(glint.atlas.y) - 0.5;
+        vec2 depth_base = floor(depth_texel_position);
+        vec2 depth_fraction = depth_texel_position - depth_base;
+        for (int oy = 0; oy <= 1; ++oy) {
+            for (int ox = 0; ox <= 1; ++ox) {
+                vec2 tap = depth_base + vec2(float(ox), float(oy));
+                if (tap.x < 0.0 || tap.y < 0.0 || tap.x > float(glint.atlas.y) - 1.0 ||
+                    tap.y > float(glint.atlas.y) - 1.0) {
+                    continue;
+                }
+                float tent = (ox == 0 ? 1.0 - depth_fraction.x : depth_fraction.x) *
+                             (oy == 0 ? 1.0 - depth_fraction.y : depth_fraction.y);
+                if (tent <= 0.0) {
+                    continue;
+                }
+                ivec2 tap_texel = clamp(ivec2(tap), ivec2(0),
+                                        ivec2(int(glint.atlas.y) - 1));
+                if (tap_texel.x == int(texel_x) && tap_texel.y == int(texel_y)) {
+                    depth_sum += distance * tent;
+                    depth_squared_sum += distance * distance * tent;
+                    depth_weight += tent;
+                }
+            }
+        }
+
+        if (normal_hit.w > 0.5) {
+            hit_distance_sum += distance;
+            hit_count += 1.0;
+            normal_sum += normal_hit.xyz;
+            if (dot(normal_hit.xyz, basis) > 0.0) {
+                backface_count += 1.0;
+            }
+        }
+    }
+
+    vec4 previous_state = probe_states[slot].offset_blend;
+    float last_traced = previous_state.w;
+    if (glint.world.x > 0.5) {
+        // A tile that now holds a different world cell must not blend the evicted cell's history.
+        float tag = glint_cell_tag(local_coord, glint.anchors);
+        if (abs(probe_states[slot].normal_frames.w - tag) > 0.5) {
+            last_traced = -1.0;
+        }
+    }
+    float age = last_traced < 0.0 ? 0.0 : clamp(float(glint.tracing.z) - last_traced, 0.0, 8.0);
+    // Per-probe hysteresis: a freshly traced probe takes the new estimate, an old one leans on
+    // history. The CLI hysteresis raises the minimum new-data weight.
+    float alpha = last_traced < 0.0 ? 1.0
+                                    : max(1.0 / (1.0 + age), 1.0 - glint.params.y);
+    vec3 probe_center = glint.origin.xyz +
+                        (vec3(float(x), float(y), float(z)) + 0.5) * glint.spacing.xyz +
+                        previous_state.xyz;
+    if (distance(probe_center, glint.camera_position.xyz) < 4.0) {
+        alpha = max(alpha, 0.25);
+    }
+
+    vec3 current = irradiance_weight > 1.0e-6 ? irradiance_sum / irradiance_weight : vec3(0.0);
+    vec4 previous = imageLoad(irradiance_atlas, irr_coord);
+    if (glint.world.x > 0.5) {
+        const vec3 luminance_weights = vec3(0.2126, 0.7152, 0.0722);
+        float previous_luminance = dot(previous.rgb, luminance_weights);
+        float current_luminance = dot(current, luminance_weights);
+        // A tag change set last_traced to -1 above; pass that through so the shared function's
+        // resident-changed branch is live instead of being dead behind a last_traced >= 0 guard.
+        alpha = glint_world_alpha(glint.params.y, age, previous_luminance, current_luminance,
+                                  last_traced < 0.0, glint.world.z, GLINT_WORLD_REJECT_RATIO,
+                                  GLINT_WORLD_REJECT_ALPHA);
+    }
+    if (last_traced >= 0.0 && irradiance_weight > 1.0e-6) {
+        current = mix(previous.rgb, current, alpha);
+    } else if (last_traced >= 0.0) {
+        current = previous.rgb;
+    }
+    if (any(isnan(current)) || any(isinf(current))) {
+        current = previous.rgb;
+    }
+    // Neighbour clamp. The bounds record was written before this dispatch from a snapshot of the
+    // previous frame's atlas, so no group reads a tile another group is writing. Clamping the
+    // blended texel rejects stale history at probe corners without removing genuine change.
+    // `limits.w` is the --glint-clamp tightness: 0 clamps to the exact snapshot bounds, 0.05 (the
+    // default) leaves 5% of the bound span as slack for genuine change.
+    if ((glint.quality.x & 1u) != 0u && bounds[slot].stats.w > 0.5) {
+        vec3 minimum = bounds[slot].minimum.rgb;
+        vec3 maximum = bounds[slot].maximum.rgb;
+        float expand = clamp(glint.limits.w, 0.0, 1.0);
+        vec3 slack = max(maximum - minimum, vec3(1.0e-4)) * expand + vec3(1.0e-5);
+        current = clamp(current, minimum - slack, maximum + slack);
+    }
+    imageStore(irradiance_atlas, irr_coord, vec4(max(current, vec3(0.0)), 1.0));
+
+    vec2 current_moments = vec2(0.0);
+    if (depth_weight > 1.0e-6) {
+        current_moments = vec2(depth_sum / depth_weight, depth_squared_sum / depth_weight);
+    }
+    vec4 previous_depth = imageLoad(depth_atlas, depth_coord);
+    if (last_traced >= 0.0 && depth_weight > 1.0e-6) {
+        current_moments = mix(previous_depth.rg, current_moments, alpha);
+    } else if (last_traced >= 0.0) {
+        current_moments = previous_depth.rg;
+    }
+    // alpha = 1 marks the probe valid for interpolation; an untouched probe keeps alpha 0.
+    imageStore(depth_atlas, depth_coord, vec4(max(current_moments, vec2(0.0)), 0.0, 1.0));
+
+    // Relocation: thread (0,0) owns the probe state. Backface-dominated, short hits mean the
+    // probe is inside a surface, so it moves along the average hit normal. The offset is bounded
+    // to 0.4 * the smallest spacing; a large move invalidates the temporal history.
+    if (texel_x == 0u && texel_y == 0u) {
+        if (hit_count > 0.0) {
+            mean_hit_distance = hit_distance_sum / hit_count;
+            backface_ratio = backface_count / hit_count;
+            if (dot(normal_sum, normal_sum) > 1.0e-8) {
+                average_hit_normal = normalize(normal_sum);
+            }
+        }
+        float min_spacing = min(min(glint.spacing.x, glint.spacing.y), glint.spacing.z);
+        float max_offset = 0.4 * min_spacing;
+        vec3 previous_offset = probe_states[slot].offset_blend.xyz;
+        vec3 target = vec3(0.0);
+        if (backface_ratio > 0.5 && mean_hit_distance < min_spacing * glint.params.w) {
+            float distance = min(mean_hit_distance + 0.15 * min_spacing, max_offset);
+            target = average_hit_normal * distance;
+        }
+        if (length(target) > max_offset) {
+            target = normalize(target) * max_offset;
+        }
+        float rate = length(target) > length(previous_offset) ? 0.35 : 0.12;
+        vec3 offset = previous_offset + (target - previous_offset) * rate;
+        if (length(offset) > max_offset) {
+            offset = normalize(offset) * max_offset;
+        }
+        bool relocated = length(offset - previous_offset) > 0.2 * min_spacing;
+        probe_states[slot].offset_blend =
+            vec4(offset, relocated ? -1.0 : float(glint.tracing.z));
+        // In world mode the unused fourth component carries the resident cell tag; the fixed path
+        // keeps the diagnostic backface ratio.
+        float tag = glint.world.x > 0.5 ? glint_cell_tag(local_coord, glint.anchors)
+                                        : backface_ratio;
+        probe_states[slot].normal_frames = vec4(average_hit_normal, tag);
+    }
+}

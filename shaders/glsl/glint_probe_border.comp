@@ -1,0 +1,122 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Glint L1 border copy. Each probe tile has a one-texel replication border so bilinear taps near
+// an octahedral seam never read a neighbouring probe. Eight by eight invocations cover the
+// interior; edge invocations also write the corresponding border row/column and corners.
+
+#include "glint.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform GlintVolume {
+    vec4 origin;
+    vec4 spacing;
+    uvec4 dims;
+    vec4 params;
+    uvec4 tracing;
+    uvec4 atlas;
+    vec4 sun_direction;
+    vec4 sun_color;
+    vec4 sky_ambient;
+    uvec4 scene;
+    vec4 camera_position;
+    vec4 limits;
+    uvec4 quality;
+    vec4 world;
+    uvec4 residency;
+    uvec4 anchors;
+} glint;
+
+layout(set = 0, binding = 1, std430) readonly buffer ProbeStates {
+    vec4 probe_state_padding[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer SceneBoxes {
+    vec4 scene_boxes[];
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer Rays {
+    vec4 ray_padding[];
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer ProbeBounds {
+    vec4 bounds_padding[];
+};
+
+layout(set = 0, binding = 5, std430) readonly buffer ProbeSchedule {
+    uint schedule[];
+};
+
+layout(set = 1, binding = 0, rgba16f) uniform image2D irradiance_atlas;
+layout(set = 1, binding = 1, rgba16f) uniform image2D depth_atlas;
+
+void main() {
+    if (glint.tracing.w == 0u) {
+        return;
+    }
+    uint local_probe = gl_WorkGroupID.z;
+    if (local_probe >= glint.scene.z) {
+        return;
+    }
+    uint probe = glint.world.x > 0.5 ? schedule[local_probe]
+                                     : (glint.scene.y + local_probe) % glint.dims.w;
+    uint px = probe % glint.dims.x;
+    uint py = (probe / glint.dims.x) % glint.dims.y;
+    uint pz = probe / (glint.dims.x * glint.dims.y);
+    uvec3 slot_coord =
+        glint_probe_slot(uvec3(px, py, pz), glint.dims.xyz, glint.residency.xyz);
+    uint slot = glint_slot_linear(slot_coord, glint.dims.xyz);
+    uint tiles_x = max(glint.atlas.z, 1u);
+    uint tile_x = slot % tiles_x;
+    uint tile_y = slot / tiles_x;
+    uint x = gl_LocalInvocationID.x;
+    uint y = gl_LocalInvocationID.y;
+
+    uint irr_stride = glint.atlas.x + 2u * GLINT_BORDER;
+    uint depth_stride = glint.atlas.y + 2u * GLINT_BORDER;
+    ivec2 irr_base = ivec2(tile_x * irr_stride, tile_y * irr_stride);
+    ivec2 depth_base = ivec2(tile_x * depth_stride, tile_y * depth_stride);
+    ivec2 irr_coord = irr_base + ivec2(int(x) + 1, int(y) + 1);
+    ivec2 depth_coord = depth_base + ivec2(int(x) + 1, int(y) + 1);
+    vec4 irradiance = imageLoad(irradiance_atlas, irr_coord);
+    vec4 moments = imageLoad(depth_atlas, depth_coord);
+
+    int irr_max = int(irr_stride) - 1;
+    int depth_max = int(depth_stride) - 1;
+    int ix = int(x) + 1;
+    int iy = int(y) + 1;
+
+    if (x == 0u) {
+        imageStore(irradiance_atlas, irr_base + ivec2(0, iy), irradiance);
+        imageStore(depth_atlas, depth_base + ivec2(0, iy), moments);
+    }
+    if (x + 1u == glint.atlas.x) {
+        imageStore(irradiance_atlas, irr_base + ivec2(irr_max, iy), irradiance);
+        imageStore(depth_atlas, depth_base + ivec2(depth_max, iy), moments);
+    }
+    if (y == 0u) {
+        imageStore(irradiance_atlas, irr_base + ivec2(ix, 0), irradiance);
+        imageStore(depth_atlas, depth_base + ivec2(ix, 0), moments);
+    }
+    if (y + 1u == glint.atlas.y) {
+        imageStore(irradiance_atlas, irr_base + ivec2(ix, irr_max), irradiance);
+        imageStore(depth_atlas, depth_base + ivec2(ix, depth_max), moments);
+    }
+    if (x == 0u && y == 0u) {
+        imageStore(irradiance_atlas, irr_base + ivec2(0, 0), irradiance);
+        imageStore(depth_atlas, depth_base + ivec2(0, 0), moments);
+    }
+    if (x + 1u == glint.atlas.x && y == 0u) {
+        imageStore(irradiance_atlas, irr_base + ivec2(irr_max, 0), irradiance);
+        imageStore(depth_atlas, depth_base + ivec2(depth_max, 0), moments);
+    }
+    if (x == 0u && y + 1u == glint.atlas.y) {
+        imageStore(irradiance_atlas, irr_base + ivec2(0, irr_max), irradiance);
+        imageStore(depth_atlas, depth_base + ivec2(0, depth_max), moments);
+    }
+    if (x + 1u == glint.atlas.x && y + 1u == glint.atlas.y) {
+        imageStore(irradiance_atlas, irr_base + ivec2(irr_max, irr_max), irradiance);
+        imageStore(depth_atlas, depth_base + ivec2(depth_max, depth_max), moments);
+    }
+}

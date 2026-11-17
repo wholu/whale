@@ -1,0 +1,84 @@
+#version 450
+
+// Fullscreen lightmap apply. Decodes the baked atlases for every covered pixel and adds the
+// Lambertian diffuse radiance to the lit HDR image. The bake stores incident irradiance E, so the
+// BRDF contributes albedo / pi. See docs/lightmaps.md and shaders/glsl/include/lightmap.glsl.
+
+#extension GL_GOOGLE_include_directive : require
+#include "lightmap.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform LightmapApplyParams {
+    vec4 viewport; // xy = pixels, zw = 1 / pixels
+    vec4 params;   // x = quality (1 = HQ), y = intensity, z = data count, w = flags
+    vec4 misc;     // x = 1/pi
+} p;
+
+layout(set = 0, binding = 1) uniform sampler2D lightmap_uv;
+layout(set = 0, binding = 2) uniform sampler2D lightmap_atlas0;
+layout(set = 0, binding = 3) uniform sampler2D lightmap_atlas1;
+layout(set = 0, binding = 4) uniform sampler2D scene_color;
+
+layout(set = 1, binding = 0) uniform sampler2D gbuffer_albedo;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_depth;
+
+layout(std430, set = 2, binding = 0) readonly buffer LightmapDataBuffer {
+    LightmapSceneData entries[];
+} scene_data;
+
+layout(rgba16f, set = 3, binding = 0) uniform writeonly image2D lit_output;
+
+const uint kApplyFlagAlbedo = 1u << 0;
+const uint kApplyFlagNormal = 1u << 1;
+const uint kApplyFlagDepth = 1u << 2;
+
+void main() {
+    const ivec2 size = imageSize(lit_output);
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= size.x || pixel.y >= size.y) {
+        return;
+    }
+
+    const vec4 lit = texelFetch(scene_color, pixel, 0);
+    const vec4 uv_sample = texelFetch(lightmap_uv, pixel, 0);
+    const uint flags = uint(p.params.w + 0.5);
+    const uint count = uint(max(p.params.z, 0.0) + 0.5);
+    const int data_index = int(floor(uv_sample.z * 255.0 + 0.5)) - 1;
+
+    bool covered = uv_sample.w > 0.5 && data_index >= 0 && uint(data_index) < count;
+    if (covered && (flags & kApplyFlagDepth) != 0u) {
+        const float depth = texelFetch(gbuffer_depth, pixel, 0).r;
+        covered = depth < 0.999999;
+    }
+    if (!covered) {
+        imageStore(lit_output, pixel, lit);
+        return;
+    }
+
+    vec3 albedo = vec3(1.0);
+    if ((flags & kApplyFlagAlbedo) != 0u) {
+        albedo = texelFetch(gbuffer_albedo, pixel, 0).rgb;
+    }
+    vec3 normal = vec3(0.0, 1.0, 0.0);
+    if ((flags & kApplyFlagNormal) != 0u) {
+        const vec3 sampled = texelFetch(gbuffer_normal, pixel, 0).xyz;
+        const float length_squared_value = dot(sampled, sampled);
+        normal = length_squared_value > 1.0e-10 ? sampled * inversesqrt(length_squared_value)
+                                                : vec3(0.0, 1.0, 0.0);
+    }
+
+    const LightmapSceneData data = scene_data.entries[data_index];
+    const vec4 coefficient0 = texture(lightmap_atlas0, uv_sample.xy);
+    const vec4 coefficient1 = texture(lightmap_atlas1, uv_sample.xy);
+
+    const vec3 incident = p.params.x > 0.5
+                              ? lightmap_decode_hq(coefficient0, coefficient1, data, normal)
+                              : lightmap_decode_lq(coefficient0, coefficient1, data, normal);
+
+    // Baked irradiance -> outgoing radiance. max() keeps quantization artifacts from subtracting
+    // light, and the half-float target clamps the rest.
+    const vec3 contribution = albedo * max(incident, vec3(0.0)) * (p.params.y * p.misc.x);
+    imageStore(lit_output, pixel, vec4(lit.rgb + contribution, lit.a));
+}

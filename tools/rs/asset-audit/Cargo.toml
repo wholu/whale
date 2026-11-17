@@ -1,0 +1,17 @@
+[package]
+name = "whale-asset-audit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Memory-safe auditor for whale cooked asset containers"
+license-file = "../../../LICENSE"
+publish = false
+
+[[bin]]
+name = "whale_asset_audit"
+path = "src/main.rs"
+
+[dependencies]
+# Decompression only. The engine pins zstd 1.5.7 for cooking; the audit tool
+# accepts any valid zstd frame and never writes one outside tests.
+zstd = { version = "0.14", default-features = false }

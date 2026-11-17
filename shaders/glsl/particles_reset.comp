@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "particles_common.glsl"
+
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 6) writeonly buffer CountersBlock { Counters counters; };
+layout(set = 0, binding = 7) writeonly buffer ArgsWrite { DrawArgs args_write; };
+
+void main() {
+    counters.alive = 0u;
+    counters.sprite = 0u;
+    counters.mesh = 0u;
+    counters.ribbon = 0u;
+    counters.light = 0u;
+    counters.killed = 0u;
+    counters.dropped = 0u;
+    counters.pad2 = 0u;
+    args_write.sprite = uvec4(0u);
+    args_write.mesh = uvec4(0u);
+    args_write.ribbon = uvec4(0u);
+    args_write.light = uvec4(0u);
+}

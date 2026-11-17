@@ -1,0 +1,325 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  # Linux: Release build, full test suite, cooked-data repro, then the portable
+  # tarball. Stripping happens on the staged copies, not the build tree.
+  linux:
+    name: release / linux-x64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang cmake ninja-build ccache \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools glslang-tools \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxinerama-dev libxss-dev libxtst-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols \
+            libegl1-mesa-dev libgles2-mesa-dev
+
+      - name: Enable ccache
+        id: ccache
+        continue-on-error: true
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-x64-release
+          max-size: 500M
+
+      - name: Configure Release with tests and tools
+        shell: bash
+        run: |
+          launcher=()
+          if [ "${{ steps.ccache.outcome }}" = "success" ] && command -v ccache >/dev/null 2>&1; then
+            launcher=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+          fi
+          cmake --preset linux-x64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DWHALE_BUILD_TESTS=ON \
+            -DWHALE_BUILD_TOOLS=ON \
+            -DWHALE_BUILD_SCRIPTING=OFF \
+            "${launcher[@]}"
+
+      - name: Build
+        shell: bash
+        run: cmake --build --preset linux-x64 --parallel
+
+      - name: Test
+        shell: bash
+        run: ctest --preset linux-x64 --output-on-failure --repeat until-pass:2
+
+      - name: Cooked-data reproducibility
+        shell: bash
+        run: |
+          ./build/linux-x64/bin/whale_cook \
+            --manifest tests/data/m16/manifest.json \
+            --out build/cook-release --repro
+
+      - name: Package and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          scripts/package-linux.sh build/linux-x64/bin dist
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  # Windows: portable, versioned ZIP produced by the same dependency-free
+  # packager as Linux/macOS. This is a distribution container, not a signed
+  # installer: signtool, the VC++ redist decision, and MSIX/WiX stay open.
+  windows:
+    name: release / windows-x64
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate or install the Vulkan SDK
+        id: vulkan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          function Find-VulkanSdk {
+            if ($env:VULKAN_SDK -and (Test-Path "$env:VULKAN_SDK\Bin")) {
+              return Get-Item $env:VULKAN_SDK
+            }
+            if (-not (Test-Path "C:\VulkanSDK")) { return $null }
+            return Get-ChildItem "C:\VulkanSDK" -Directory -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending | Select-Object -First 1
+          }
+          $sdk = Find-VulkanSdk
+          if (-not $sdk -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Write-Host "Vulkan SDK not preinstalled; trying winget."
+            winget install --id LunarG.VulkanSDK --exact --silent `
+              --accept-package-agreements --accept-source-agreements 2>&1 | Out-Host
+            $sdk = Find-VulkanSdk
+          }
+          if (-not $sdk) { throw "Vulkan SDK is required to build the shipped shaders." }
+          Write-Host "Using Vulkan SDK at $($sdk.FullName)"
+          "VULKAN_SDK=$($sdk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$($sdk.FullName)\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Configure Release with samples
+        shell: bash
+        run: |
+          cmake --preset windows-x64-release \
+            -DWHALE_BUILD_SAMPLES=ON \
+            -DWHALE_BUILD_TESTS=ON \
+            -DWHALE_BUILD_TOOLS=ON \
+            -DWHALE_BUILD_SCRIPTING=OFF
+
+      - name: Build whale_editor, whale_game, and the cooker
+        shell: bash
+        run: |
+          cmake --build --preset windows-x64-release --parallel \
+            --target whale_editor whale_game whale_cook
+
+      - name: Test (portable and cooker smoke subset)
+        shell: bash
+        run: |
+          ctest --preset windows-x64-release --output-on-failure \
+            -R "^(whale_packaging|whale_mcp_selftest|contentgen_unit|whale_cook_repro)$"
+
+      - name: Windows packager self-test
+        shell: bash
+        run: python scripts/tests/test_package_windows.py
+
+      - name: Package Windows ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          python scripts/package.py package \
+            --platform windows \
+            --bin-dir build/windows-x64-release/bin \
+            --out-dir dist \
+            --version "${GITHUB_REF_NAME#v}" \
+            --arch x64 \
+            --executables whale_game,whale_editor \
+            --verify
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  # macOS: universal Release bundle. Developer ID + notarization run only when
+  # the signing secrets are present; otherwise the job still proves the bundle
+  # builds and is ad-hoc signed.
+  macos:
+    name: release / macos-universal
+    runs-on: macos-14
+    timeout-minutes: 150
+    env:
+      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      WHALE_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan and build tools
+        run: brew install cmake ninja vulkan-headers vulkan-loader molten-vk glslang
+
+      - name: Import the Developer ID certificate
+        if: env.MACOS_CERTIFICATE != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p actions build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p actions build.keychain
+          security import "$RUNNER_TEMP/certificate.p12" -k build.keychain \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k actions build.keychain
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security find-identity -v -p codesigning
+
+      - name: Configure Release with tests
+        shell: bash
+        run: |
+          export CMAKE_PREFIX_PATH="$(brew --prefix)"
+          export VULKAN_SDK="$(brew --prefix)"
+          cmake --preset macos-universal \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DWHALE_BUILD_TESTS=ON \
+            -DWHALE_BUILD_TOOLS=ON \
+            -DWHALE_BUILD_SCRIPTING=OFF
+
+      - name: Build
+        shell: bash
+        run: cmake --build --preset macos-universal --parallel
+
+      - name: Test
+        shell: bash
+        run: ctest --preset macos-universal --output-on-failure --repeat until-pass:2
+
+      - name: Package (ad-hoc or Developer ID)
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$(brew --prefix)"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          icd="$(find "$prefix" -name 'MoltenVK_icd.json' | head -n1)"
+          export WHALE_FRAMEWORKS="$prefix/lib/libvulkan.1.dylib $prefix/lib/libMoltenVK.dylib"
+          export WHALE_VULKAN_ICD="$icd"
+          scripts/package-macos.sh build/macos-universal/bin dist
+          ls -l dist
+
+      - name: Notarize and staple
+        if: env.MACOS_CERTIFICATE != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          xcrun notarytool store-credentials whale-notary \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
+          scripts/notarize-macos.sh dist/stage/whale.app \
+            "dist/whale-${version}-macos-universal.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    name: publish / GitHub release
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-release
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist
+
+      - name: Verify the downloaded Windows artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          python3 scripts/package.py verify \
+            --platform windows \
+            --artifact "dist/whale-${version}-windows-x64.zip" \
+            --executables whale_game,whale_editor
+
+      - name: Combined checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f dist/SHA256SUMS
+          (cd dist && sha256sum *.tar.gz *.zip | sort -k2 > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.tar.gz dist/*.zip dist/SHA256SUMS --clobber
+          else
+            gh release create "$tag" dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
+              --title "$tag" --generate-notes
+          fi

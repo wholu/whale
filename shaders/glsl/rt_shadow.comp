@@ -1,0 +1,135 @@
+#version 460
+
+// Ray-traced shadow visibility (hardware ray query).
+//
+// This is the GPU twin of renderer::rt_shadow_visibility() from engine/renderer/src/RayTracing.cpp.
+// It mirrors that CPU contract statement for statement so the reference test can compare the two:
+//
+//   * the ray origin is offset along the surface normal by `bias`,
+//   * each sample direction is one cone-jittered direction around the light vector,
+//     generated from the same Fibonacci-disk / golden-angle sequence as the CPU side, so sample
+//     slot i is identical on both,
+//   * `t` spans [t_min, max_distance]; any hit inside that interval occludes.
+//
+// Whale-native choices (deliberately not copied from any reference engine):
+//   * the visibility value is written as *unoccluded fraction*, never as a shadow mask, so the
+//     deferred pass multiplies it in directly;
+//   * multi-frame accumulation is driven by `sample_slot`, which rotates the sequence offset
+//     without touching the frame's jitter, so a moving camera and a still light converge together;
+//   * when the extension is unavailable the shader is never dispatched -- the pass is the gate,
+//     not a runtime branch.
+//
+// Output: r = visibility in [0,1] (1 = fully lit), g = hit distance / max_distance (debug),
+// b = samples traced / samples requested (cost heat), a = 1 when the pass ran.
+
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 1, std140) uniform RtShadowParams {
+    mat4 inverse_view_projection;
+    vec4 camera_position;   // xyz, frame index
+    vec4 sun_direction;     // xyz (towards the light), w = cone angle
+    vec4 sun_color;         // rgb, unused
+    vec4 params0;           // x = bias, y = max distance, z = sample slot, w = sample count
+    vec4 params1;           // x = mask, y = strength, z = width, w = height
+    vec4 params2;           // x = t_min, y = enabled, z = debug, w = unused
+} p;
+layout(set = 0, binding = 2) uniform sampler2D depth_tex;
+layout(set = 0, binding = 3) uniform sampler2D normal_tex;
+layout(rgba16f, set = 0, binding = 4) uniform writeonly image2D out_visibility;
+
+const float kGoldenAngle = 2.39996322972865332;
+
+// Fibonacci disk sample: same construction as renderer::rt_shadow_ray_direction. A uniform disk
+// of radius r maps to a cone of half-angle `cone_angle`; index and count fix the sample so the
+// CPU and GPU agree exactly.
+vec3 sample_cone_direction(vec3 axis, float cone_angle, uint index, uint count, uint offset) {
+    if (cone_angle <= 0.0) {
+        return normalize(axis);
+    }
+    uint n = max(count, 1u);
+    uint i = (index + offset) % n;
+    float u = (float(i) + 0.5) / float(n);
+    float radius = sqrt(u);
+    float phi = float(i) * kGoldenAngle;
+    // Orthonormal frame around the axis.
+    vec3 helper = abs(axis.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(helper, axis));
+    vec3 bitangent = cross(axis, tangent);
+    float tan_half = tan(clamp(cone_angle, 0.0, 1.5));
+    vec3 dir = normalize(axis + (tangent * cos(phi) + bitangent * sin(phi)) * radius * tan_half);
+    return dir;
+}
+
+// World position from a full-resolution screen UV. The depth buffer stores [0,1] with 1 = far,
+// matching the project's depth convention (docs/conventions.md), so no reverse-Z flip is needed.
+vec3 world_from_uv(vec2 uv, float depth01) {
+    vec4 ndc = vec4(uv * 2.0 - 1.0, depth01, 1.0);
+    vec4 world = p.inverse_view_projection * ndc;
+    return world.xyz / world.w;
+}
+
+float trace_visibility(vec3 origin, vec3 normal, uint samples, uint slot, uint mask, inout float hit_sum, out float traced_ratio) {
+    vec3 light = normalize(p.sun_direction.xyz);
+    float cone = p.sun_direction.w;
+    uint traced = 0u;
+    uint lit = 0u;
+    for (uint i = 0u; i < samples; ++i) {
+        vec3 dir = sample_cone_direction(light, cone, i, samples, slot);
+        // Reject samples below the surface: a cone that wraps behind the horizon must not
+        // darken a lit point. The CPU reference clamps the same way.
+        if (dot(dir, normal) <= 0.0) {
+            --samples; // ignore this slot without changing the accumulated weight
+            continue;
+        }
+        rayQueryEXT query;
+        rayQueryInitializeEXT(query, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                              mask, origin, max(p.params2.x, 1e-4), dir, p.params0.y);
+        while (rayQueryProceedEXT(query)) {
+        }
+        ++traced;
+        if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            ++lit;
+        } else {
+            hit_sum += rayQueryGetIntersectionTEXT(query, true);
+        }
+    }
+    traced_ratio = float(traced) / max(float(max(samples, 1u)), 1.0);
+    float count = float(max(traced, 1u));
+    return float(lit) / count;
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(int(p.params1.z), int(p.params1.w));
+    if (coord.x >= size.x || coord.y >= size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    float depth01 = texture(depth_tex, uv).r;
+    if (depth01 >= 1.0) {
+        // Background: fully lit, no cost, and no geometry to shade.
+        imageStore(out_visibility, coord, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 position = world_from_uv(uv, depth01);
+    vec3 normal = normalize(texture(normal_tex, uv).xyz);
+
+    uint samples = max(uint(p.params0.w), 1u);
+    uint slot = uint(p.params0.z);
+    uint mask = uint(p.params1.x);
+
+    float hit_sum = 0.0;
+    float traced_ratio = 0.0;
+    float visibility = trace_visibility(position + normal * p.params0.x, normal, samples, slot, mask,
+                                        hit_sum, traced_ratio);
+
+    float strength = clamp(p.params1.y, 0.0, 1.0);
+    float applied = mix(1.0, visibility, strength);
+    float hit_distance = traced_ratio > 0.0 ? clamp(hit_sum / max(1.0, float(samples) * traced_ratio), 0.0, p.params0.y) : 0.0;
+    imageStore(out_visibility, coord, vec4(applied, hit_distance / max(p.params0.y, 1e-4), traced_ratio, 1.0));
+}
